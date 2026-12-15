@@ -38,7 +38,7 @@ export type LanguageCode = "ru" | "en";
 
 export interface PendingActionState {
   createdAt: string;
-  type: "new-chat" | "search" | "rename" | "goal" | "section" | "plan" | "skill" | "review" | "find-message" | "find-action" | "budget";
+  type: "new-chat" | "search" | "rename" | "goal" | "section" | "plan" | "skill" | "review" | "find-message" | "find-action" | "budget" | "project-name" | "project-parent";
   threadId?: string | null;
   project?: string | null;
   value?: string;
@@ -53,6 +53,7 @@ export interface PersistedChatState {
   webSearch: "default" | "disabled" | "cached" | "live";
   replySize: number;
   favoriteThreadIds: string[];
+  createdProjectPaths: string[];
   language: LanguageCode;
   notificationMode: NotificationMode;
   pendingAction: PendingActionState | null;

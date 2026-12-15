@@ -7,6 +7,7 @@ import { InteractiveTask, Task, localOptions } from "./interactive";
 import { t } from "./i18n";
 import { escapeHtml } from "./message-format";
 import { isSameOrParentPath } from "./path-utils";
+import { createProjectFolder, listProjectFolders, validProjectName } from "./project-folders";
 import { InlineKeyboardButton } from "./telegram-api";
 import { PendingActionState, PersistedChatState } from "./types";
 import { extensions, gitReport, visibleHistory } from "./workspace";
@@ -21,6 +22,7 @@ interface ChoiceList {
   title: string;
   back: string;
   entries: Option[];
+  pending?: PendingActionState;
 }
 interface Controls {
   config: AppConfig;
@@ -32,6 +34,7 @@ interface Controls {
   busy: (chat: number) => boolean;
   start: (chat: number, task: Task) => Promise<void>;
   select: (chat: number, id: string | null) => Promise<void>;
+  projectCreated: (chat: number, directory: string, messageId?: number) => Promise<void>;
   home: (chat: number, messageId?: number, notice?: string) => Promise<void>;
 }
 export function button(data: string, text: string): InlineKeyboardButton {
@@ -42,6 +45,7 @@ const MAX_CHOICES = 40;
 
 // Search only opens screens. Actions that change a thread still require their normal confirmation.
 const destinations = [
+  ["project-name", "Создать новый проект и выбрать папку", "Create a new project and choose a folder"],
   ["library", "Недавние, избранное и поиск", "Recents, favorites and search"],
   ["archive", "Архив и восстановление", "Archive and restore"],
   ["sections", "Разделы чатов", "Chat sections"],
@@ -69,9 +73,9 @@ export class ControlPanel {
     return withServer(this.ui.config.codexCliPath, state.selectedProjectPath || this.ui.config.projectsRoot, run);
   }
 
-  async chooser(chat: number, state: State, messageId: number | undefined, title: string, back: string, entries: Option[]) {
+  async chooser(chat: number, state: State, messageId: number | undefined, title: string, back: string, entries: Option[], pending?: PendingActionState) {
     const id = crypto.randomBytes(7).toString("hex");
-    this.choices.set(id, { chatId: chat, thread: state.selectedThreadId, project: state.selectedProjectPath, title, back, entries });
+    this.choices.set(id, { chatId: chat, thread: state.selectedThreadId, project: state.selectedProjectPath, title, back, entries, pending });
     if (this.choices.size > MAX_CHOICES) this.choices.delete(this.choices.keys().next().value!);
     await this.list(chat, state, messageId, id, "p", 0);
   }
@@ -80,10 +84,13 @@ export class ControlPanel {
     const list = this.choices.get(id);
     const ru = state.language === "ru";
     if (!list || list.chatId !== chat || list.thread !== state.selectedThreadId || list.project !== state.selectedProjectPath ||
+        (list.pending && (state.pendingAction?.type !== list.pending.type ||
+          state.pendingAction.createdAt !== list.pending.createdAt || state.pendingAction.value !== list.pending.value)) ||
         !Number.isSafeInteger(index) || index < 0 || !["p", "s"].includes(type)) {
       return this.ui.home(chat, messageId, ru ? "Открой список заново." : "Reopen this list.");
     }
     const { entries, title, back } = list;
+    if (!list.pending && state.pendingAction) await this.ui.store.setPendingAction(chat, null);
     if (type === "s") {
       const entry = entries[index];
       if (!entry) return this.ui.home(chat, messageId);
@@ -109,8 +116,66 @@ export class ControlPanel {
       (entries.length ? "" : ru ? "\n\nЗдесь пока пусто." : "\n\nNothing here yet."), rows);
   }
 
+  private async projectParents(chat: number, state: State, parent: string, messageId?: number, error?: string): Promise<void> {
+    const ru = state.language === "ru";
+    const pending = state.pendingAction;
+    if (pending?.type !== "project-parent" || !pending.value) return this.open(chat, "ui:project-name", messageId);
+    if (this.ui.busy(chat)) return this.open(chat, "ui:task", messageId);
+    const name = pending.value;
+    const root = path.resolve(this.ui.config.projectsRoot);
+    let children: string[];
+    try {
+      children = await listProjectFolders(root, parent);
+    } catch {
+      const unavailable = ru ? "Не удалось открыть папку." : "Could not open this folder.";
+      if (parent !== root) return this.projectParents(chat, state, root, messageId, unavailable);
+      return this.ui.screen(chat, messageId, escapeHtml(unavailable), [[b("projects:0", t(state.language, "back"))]]);
+    }
+    const here = path.relative(root, parent) || path.basename(root) || root;
+    const title = [error, ru ? "Где создать «" + name + "»?" : "Where should “" + name + "” go?", "📁 " + here].filter(Boolean).join("\n");
+    const options: Option[] = [
+      { name: ru ? "＋ Создать здесь" : "＋ Create here", select: async mid => {
+        if (this.ui.busy(chat)) return this.open(chat, "ui:task", mid);
+        let directory: string;
+        try {
+          directory = await createProjectFolder(root, parent, name);
+        } catch (failure) {
+          const exists = (failure as NodeJS.ErrnoException).code === "EEXIST";
+          const message = exists
+            ? (ru ? "Такое имя уже занято. Выбери другую папку или измени название." : "That name is taken. Choose another folder or change the name.")
+            : (ru ? "Не удалось создать папку. Выбери другую директорию." : "Could not create the folder. Choose a different directory.");
+          return this.projectParents(chat, state, parent, mid, message);
+        }
+        await this.ui.projectCreated(chat, directory, mid);
+      } },
+      { name: ru ? "Изменить название" : "Change the name", select: mid => this.open(chat, "ui:project-name", mid) }
+    ];
+    if (parent !== root) {
+      options.push({ name: ru ? "↑ На уровень выше" : "↑ Go up one level",
+        select: mid => this.projectParents(chat, state, path.dirname(parent), mid) });
+    }
+    options.push(...children.map(child => ({
+      name: "📁 " + child, select: (mid?: number) => this.projectParents(chat, state, path.join(parent, child), mid)
+    })));
+    return this.chooser(chat, state, messageId, title, "projects:0", options, pending);
+  }
+
   async input(chat: number, state: State, value: string): Promise<void> {
     const pending = state.pendingAction!;
+    if (pending.type === "project-parent") {
+      return this.projectParents(chat, state, path.resolve(this.ui.config.projectsRoot));
+    }
+    if (pending.type === "project-name") {
+      if (this.ui.busy(chat)) return this.open(chat, "ui:task");
+      if (!validProjectName(value)) {
+        const description = state.language === "ru"
+          ? "Введи допустимое имя папки Windows. До 100 символов, без слешей и точки в конце."
+          : "Enter a valid Windows folder name. Use up to 100 characters, with no slashes or trailing dot.";
+        return this.ui.screen(chat, undefined, escapeHtml(description), [[b("projects:0", t(state.language, "back"))]]);
+      }
+      const updated = await this.ui.store.setPendingAction(chat, "project-parent", value);
+      return this.projectParents(chat, updated, path.resolve(this.ui.config.projectsRoot));
+    }
     await this.ui.store.setPendingAction(chat, null);
     const threadId = state.selectedThreadId;
     const ru = state.language === "ru";
@@ -216,8 +281,14 @@ export class ControlPanel {
       await store.setPendingAction(chat, null);
       return this.open(chat, "ui:" + param, messageId);
     }
-    if (state.pendingAction) await store.setPendingAction(chat, null);
     if (action === "list") return this.list(chat, state, messageId, param, mode, Number(raw));
+    if (state.pendingAction) await store.setPendingAction(chat, null);
+    if (action === "project-name") {
+      if (this.ui.busy(chat)) return this.open(chat, "ui:task", messageId);
+      await store.setPendingAction(chat, "project-name");
+      return this.ui.screen(chat, messageId, tr("Напиши название нового проекта.", "Send the name of the new project."),
+        [[b("projects:0", tr("Отмена", "Cancel"))]]);
+    }
     if (action === "actions") return ask("find-action",
       tr("Что найти? Например, «модель», «Git» или «уведомления».", "What do you need? Try “model”, “Git” or “notifications”."), "ui:more");
     if (action === "more") {

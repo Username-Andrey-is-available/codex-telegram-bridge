@@ -74,7 +74,8 @@ export class TelegramCodexBridge {
         { messageId, parse_mode: "HTML", reply_markup: { inline_keyboard: rows } }),
       report: (chat, title, text) => this.sendLongMessage(chat, text, title, false),
       home: (chat, mid, notice) => this.renderMainMenu(chat, mid, notice),
-      select: (chat, id) => this.panelSelect(chat, id)
+      select: (chat, id) => this.panelSelect(chat, id),
+      projectCreated: (chat, directory, mid) => this.activateCreatedProject(chat, directory, mid)
     });
     this.bot = new TelegramBot(config.botToken, { polling: false });
     this.cliBridge = new CodexCliBridge(config.codexCliPath);
@@ -198,6 +199,11 @@ export class TelegramCodexBridge {
         }
         return this.panel.open(chat, "ui:" + actions[command]);
       })().catch(error => this.handleHandlerError(chat, error));
+    });
+
+    this.bot.onText(/^\/newproject(?:@\w+)?$/i, message => {
+      if (!this.isAuthorized(message.from)) return;
+      void this.panel.open(message.chat.id, "ui:project-name").catch(error => this.handleHandlerError(message.chat.id, error));
     });
 
     this.bot.onText(/^\/start(?:@\w+)?(?:\s+.*)?$/i, (message) => {
@@ -576,6 +582,7 @@ export class TelegramCodexBridge {
       return;
     }
 
+    await this.store.setPendingAction(chatId, null);
     await this.renderProjects(chatId, 0);
   }
 
@@ -703,7 +710,7 @@ export class TelegramCodexBridge {
     const lang = state.language;
     const normalizedQuery = query.toLowerCase();
     const [projects, threads] = await Promise.all([
-      this.sessions.listProjects(this.config.projectsRoot),
+      this.sessions.listProjects(this.config.projectsRoot, state.createdProjectPaths),
       this.sessions.listThreads()
     ]);
 
@@ -775,7 +782,8 @@ export class TelegramCodexBridge {
     const prompts = {
       search: t(lang, "search"), "new-chat": t(lang, "new.chat"), rename: "Название", goal: "Цель",
       section: "Раздел", plan: "План", skill: "Навык", review: "Ревью", "find-message": "Поиск в чате",
-      "find-action": "Поиск функции", budget: "Бюджет токенов"
+      "find-action": "Поиск функции", budget: "Бюджет токенов",
+      "project-name": "Название проекта", "project-parent": "Выбор папки"
     };
 
     const lines = [
@@ -861,7 +869,7 @@ export class TelegramCodexBridge {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     const pinned = new Set(state.pinnedProjectPaths.map((value) => value.toLowerCase()));
-    const projects = prioritizeProjects(await this.sessions.listProjects(this.config.projectsRoot), pinned);
+    const projects = prioritizeProjects(await this.sessions.listProjects(this.config.projectsRoot, state.createdProjectPaths), pinned);
     const pageSize = Math.min(5, this.config.projectsPageSize);
     const totalPages = Math.max(1, Math.ceil(Math.max(projects.length, 1) / pageSize));
     const currentPage = clampPage(page, totalPages);
@@ -881,6 +889,7 @@ export class TelegramCodexBridge {
     });
 
     if (totalPages > 1) rows.push(buildProjectsPagerRow(currentPage, totalPages, lang));
+    rows.push([button("ui:project-name", lang === "ru" ? "＋ Создать проект" : "＋ Create project")]);
     rows.push([
       { callback_data: "search", text: t(lang, "search") },
       { callback_data: "menu", text: t(lang, "back") }
@@ -901,16 +910,19 @@ export class TelegramCodexBridge {
     });
   }
 
-  private async resolveProject(key: string): Promise<string | null> {
+  private async resolveProject(chatId: number, key: string): Promise<string | null> {
     if (!this.pathByProjectKey.has(key)) {
-      for (const project of await this.sessions.listProjects(this.config.projectsRoot)) this.getProjectKey(project.path);
+      const state = await this.store.getChatState(chatId);
+      for (const project of await this.sessions.listProjects(this.config.projectsRoot, state.createdProjectPaths)) {
+        this.getProjectKey(project.path);
+      }
     }
     const candidate = this.pathByProjectKey.get(key);
     return candidate && isSameOrParentPath(this.config.projectsRoot, candidate) ? candidate : null;
   }
 
   private async renderThreads(chatId: number, projectKey: string, page: number, messageId?: number): Promise<void> {
-    const projectPath = await this.resolveProject(projectKey);
+    const projectPath = await this.resolveProject(chatId, projectKey);
     if (!projectPath) {
       await this.bot.sendMessage(chatId, await this.localized(chatId, "Проект не найден. Обнови список проектов.", "Project was not found. Refresh the list and try again."));
       return;
@@ -1051,8 +1063,14 @@ export class TelegramCodexBridge {
     };
   }
 
+  private async activateCreatedProject(chatId: number, directory: string, messageId?: number): Promise<void> {
+    await this.store.setSelectedProject(chatId, directory, true);
+    await this.stopTailer(chatId);
+    await this.renderMainMenu(chatId, messageId, await this.localized(chatId, "Проект создан", "Project created"));
+  }
+
   private async selectProject(chatId: number, projectKey: string, messageId?: number): Promise<void> {
-    const projectPath = await this.resolveProject(projectKey);
+    const projectPath = await this.resolveProject(chatId, projectKey);
     if (!projectPath) {
       await this.bot.sendMessage(chatId, await this.localized(chatId, "Проект не найден. Обнови список проектов.", "Project was not found. Refresh the list and try again."));
       return;

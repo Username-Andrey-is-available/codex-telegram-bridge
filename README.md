@@ -153,6 +153,10 @@ The home card has four buttons, **Projects**, **Chats**, **New chat** and **More
 Use `/where` → **Details** for paths, thread ID and connection information.
 Use `/last` to read the previous reply after switching chats.
 
+To create a workspace, open **Projects → Create project** or send `/newproject`.
+Enter a folder name and browse the folders under `PROJECTS_ROOT`. Use **Create here**
+to create and select the new folder. The next message starts a Codex chat there.
+
 Long Codex replies appear as one message with **← / →** page buttons. Short replies
 are shown in full. Headings, bold text, inline code, code blocks and web links use
 Telegram HTML formatting. Each page has balanced formatting, including code blocks

@@ -41,13 +41,12 @@ export class CodexSessionStore {
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
-  async listProjects(projectsRoot: string): Promise<ProjectInfo[]> {
+  async listProjects(projectsRoot: string, createdPaths: string[] = []): Promise<ProjectInfo[]> {
     const threads = await this.listThreads();
     const projectMap = new Map<string, ProjectInfo>();
-    const normalizedRoot = normalizePath(projectsRoot);
 
     for (const thread of threads) {
-      if (!thread.cwd || !isSameOrParentPath(normalizedRoot, thread.cwd)) {
+      if (!thread.cwd || !isSameOrParentPath(projectsRoot, thread.cwd)) {
         continue;
       }
 
@@ -71,7 +70,9 @@ export class CodexSessionStore {
     }
 
     const filesystemProjects = await this.readFilesystemProjects(projectsRoot);
-    for (const filesystemProject of filesystemProjects) {
+    const directories = await Promise.all(createdPaths.filter(directory => isSameOrParentPath(projectsRoot, directory))
+      .map(async directory => (await fs.stat(directory).catch(() => null))?.isDirectory() ? directory : null));
+    for (const filesystemProject of [...filesystemProjects, ...directories.filter((directory): directory is string => directory !== null)]) {
       const key = normalizePath(filesystemProject);
       if (projectMap.has(key)) {
         continue;

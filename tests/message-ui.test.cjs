@@ -341,3 +341,65 @@ test('startup checks a private chat username before resuming mirrors in username
   await bridge.restoreTailers();
   assert.equal(started, 1);
 });
+test('create project picks a nested parent, persists it and starts the next chat there', async t => {
+  const dir = await temporaryDirectory(t);
+  const parent = path.join(dir, 'Папка');
+  const directory = path.join(parent, 'Мой проект & код');
+  await fs.mkdir(parent);
+  const { bridge, calls } = mockBridge(dir);
+  await bridge.store.setSelectedThread(42, 'old', dir);
+  await press(bridge, 'projects:0');
+  await press(bridge, buttons(calls).find(item => item.callback_data === 'ui:project-name').callback_data);
+  await bridge.handlePlainText(42, { id: 42 }, '..\\escape');
+  assert.match(calls.at(-1).text, /допустимое имя/);
+  await bridge.handlePlainText(42, { id: 42 }, 'Мой проект & код');
+  assert.match(calls.at(-1).text, /Мой проект &amp; код/);
+  await press(bridge, buttons(calls).find(item => item.text.includes('Папка')).callback_data);
+  const create = buttons(calls).find(item => item.text.includes('Создать здесь')).callback_data;
+  await fs.mkdir(directory);
+  await press(bridge, create);
+  assert.match(calls.at(-1).text, /имя уже занято/);
+  await fs.rename(directory, path.join(parent, 'Existing project'));
+  await press(bridge, buttons(calls).find(item => item.text.includes('Создать здесь')).callback_data);
+  assert.ok((await fs.stat(directory)).isDirectory());
+  const reopened = mockBridge(dir);
+  const state = await reopened.bridge.store.getChatState(42);
+  assert.equal(state.selectedProjectPath, directory);
+  assert.equal(state.selectedThreadId, null);
+  assert.equal(state.pendingAction, null);
+  await press(reopened.bridge, 'projects:0');
+  assert.ok(buttons(reopened.calls).some(item => item.text.includes('Мой проект & код')));
+  let prompt;
+  reopened.bridge.startInteractive = async (id, task, createThread) => {
+    prompt = [id, task.prompt, createThread, (await reopened.bridge.store.getChatState(id)).selectedProjectPath];
+  };
+  await reopened.bridge.handlePlainText(42, { id: 42 }, 'Начать работу');
+  assert.deepEqual(prompt, [42, 'Начать работу', true, directory]);
+});
+
+test('project creation rejects reserved names and directory links outside the root', async t => {
+  const { validProjectName, createProjectFolder, listProjectFolders } = require('../dist/project-folders');
+  const root = await temporaryDirectory(t);
+  const outside = await temporaryDirectory(t);
+  const link = path.join(root, 'junction');
+  await fs.symlink(outside, link, 'junction');
+  assert.deepEqual(await listProjectFolders(root, root), []);
+  await assert.rejects(createProjectFolder(root, link, 'Example'), /outside projects root/);
+  await assert.rejects(createProjectFolder(root, outside, 'Example'), /outside projects root/);
+  for (const name of ['', '.', '..', '.hidden', 'C:\\name', 'sub/dir', 'COM¹.tmp', 'CON', 'NUL .txt', 'name.']) {
+    assert.equal(validProjectName(name), false, name);
+  }
+  assert.equal(validProjectName('мой пример 01'), true);
+});
+
+test('a project choice expires when the owner cancels the wizard', async t => {
+  const dir = await temporaryDirectory(t);
+  const { bridge, calls } = mockBridge(dir);
+  await press(bridge, 'ui:project-name');
+  await bridge.handlePlainText(42, { id: 42 }, 'Cancelled');
+  const create = buttons(calls).find(item => item.text.includes('Создать здесь')).callback_data;
+  await press(bridge, 'projects:0');
+  await press(bridge, create);
+  assert.match(calls.findLast(c => c.kind === 'edit').text, /Открой список заново/);
+  await assert.rejects(fs.stat(path.join(dir, 'Cancelled')), { code: 'ENOENT' });
+});

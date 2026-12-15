@@ -15,6 +15,7 @@ function createDefaultChatState(): PersistedChatState {
     execution: "auto", access: "read-only", model: null, effort: null, tier: null,
     webSearch: "default", replySize: 2800,
     favoriteThreadIds: [],
+    createdProjectPaths: [],
     language: "ru",
     notificationMode: "all",
     pendingAction: null,
@@ -49,7 +50,7 @@ function dedupeLimited(values: string[], limit: number): string[] {
 }
 
 function normalizePendingAction(value: PendingActionState | null | undefined): PendingActionState | null {
-  if (!value || !["new-chat", "search", "rename", "goal", "section", "plan", "skill", "review", "find-message", "find-action", "budget"].includes(value.type)) {
+  if (!value || !["new-chat", "search", "rename", "goal", "section", "plan", "skill", "review", "find-message", "find-action", "budget", "project-name", "project-parent"].includes(value.type)) {
     return null;
   }
 
@@ -86,6 +87,7 @@ function normalizeChatState(state: Partial<PersistedChatState> | null | undefine
     tier: typeof state?.tier === "string" && /^[\w-]+$/.test(state.tier) ? state.tier : null,
     webSearch: state?.webSearch && ["disabled", "cached", "live"].includes(state.webSearch) ? state.webSearch : "default",
     replySize: state?.replySize && [1000, 1800, 2800, 3500].includes(state.replySize) ? state.replySize : 2800,
+    createdProjectPaths: dedupeLimited(Array.isArray(state?.createdProjectPaths) ? state.createdProjectPaths : [], Infinity),
     favoriteThreadIds: dedupeLimited(Array.isArray(state?.favoriteThreadIds) ? state.favoriteThreadIds : [], maxRecents),
     language: normalizeLanguage(state?.language),
     notificationMode: normalizeNotificationMode(state?.notificationMode),
@@ -198,9 +200,10 @@ export class TelegramBotStore {
     });
   }
 
-  async setSelectedProject(chatId: number, projectPath: string): Promise<PersistedChatState> {
+  async setSelectedProject(chatId: number, projectPath: string, created = false): Promise<PersistedChatState> {
     return this.updateChatState(chatId, (state) => {
       state.selectedProjectPath = projectPath;
+      if (created) state.createdProjectPaths = dedupeLimited([projectPath, ...state.createdProjectPaths], Infinity);
       state.selectedThreadId = null;
       state.pendingAction = null;
       state.recentProjectPaths = dedupeLimited([projectPath, ...state.recentProjectPaths], this.maxRecents);
