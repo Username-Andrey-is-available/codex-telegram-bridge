@@ -8,6 +8,7 @@
   "scripts": {
     "build": "rimraf dist && tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test tests/message-ui.test.cjs tests/interactive.test.cjs",
     "dev": "tsx src/index.ts",
     "pack:release": "powershell -ExecutionPolicy Bypass -File scripts\\pack-release.ps1",
     "start": "node dist/index.js"

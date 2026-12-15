@@ -160,7 +160,10 @@ export class CodexSessionStore {
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean)
-        .map((line) => JSON.parse(line) as SessionIndexEntry);
+        .flatMap(line => {
+          try { return [JSON.parse(line) as SessionIndexEntry]; }
+          catch { return []; } // Codex can be appending the last line.
+        });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {
@@ -311,8 +314,14 @@ export class SessionFileTailer {
     const stat = await fs.stat(this.filePath);
     this.currentOffset = stat.size;
 
+    let reading = false;
     this.interval = setInterval(() => {
-      void this.tick();
+      if (reading) return;
+      reading = true;
+      void this.tick().catch(error => {
+        if (error.code === "ENOENT") this.stop(); // The thread may have moved to the archive.
+        else console.error("[telegram] Could not mirror this session update.");
+      }).finally(() => { reading = false; });
     }, this.pollIntervalMs);
   }
 
@@ -406,10 +415,8 @@ function extractAssistantMessage(parsedLine: any): AssistantMessage | null {
     return null;
   }
 
-  const phase =
-    parsedLine.payload?.phase === "commentary" || parsedLine.payload?.phase === "final"
-      ? parsedLine.payload.phase
-      : "unknown";
+  const phase = parsedLine.payload?.phase === "commentary" ? "commentary"
+    : ["final", "final_answer"].includes(parsedLine.payload?.phase) ? "final" : "unknown";
 
   return {
     fingerprint: crypto.createHash("sha1").update(`${parsedLine.timestamp}|${phase}|${text}`).digest("hex"),
@@ -433,7 +440,7 @@ function extractUserMessage(parsedLine: any): string | null {
 
   for (const entry of content) {
     if (entry?.type === "input_text" && typeof entry.text === "string") {
-      const value = entry.text.trim();
+      const value = cleanUserText(entry.text);
       if (value && value !== "<image>") {
         textParts.push(value);
       }
@@ -483,10 +490,25 @@ function sanitizeThreadTitle(value: string | null | undefined): string | null {
     return null;
   }
 
-  const normalized = value.replace(/\s+/g, " ").trim();
+  // Index entries can contain an already-truncated environment block too.
+  if (isContextPreamble(value)) return null;
+  const normalized = cleanUserText(value).replace(/\s+/g, " ").trim();
   if (!normalized) {
     return null;
   }
 
   return normalized.length > 80 ? `${normalized.slice(0, 77).trim()}...` : normalized;
+}
+
+function isContextPreamble(text: string): boolean {
+  return /^\s*(?:# AGENTS\.md instructions for\b|<(?:environment_context|permissions instructions|skills_instructions|turn_aborted|external_codex_apps_open_page)\b)/i.test(text);
+}
+
+function cleanUserText(text: string): string {
+  if (/^\s*# AGENTS\.md instructions for\b/i.test(text)) return "";
+  const cleaned = text
+    .replace(/<(environment_context|permissions instructions|skills_instructions|turn_aborted|external_codex_apps_open_page)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, "")
+    .trim();
+  return isContextPreamble(cleaned) ? "" : cleaned;
 }

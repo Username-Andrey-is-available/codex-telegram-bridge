@@ -12,6 +12,8 @@ const PENDING_ACTION_TTL_MS = 30 * 60 * 1000;
 
 function createDefaultChatState(): PersistedChatState {
   return {
+    execution: "auto", access: "read-only", model: null, effort: null, tier: null,
+    webSearch: "default", replySize: 2800,
     favoriteThreadIds: [],
     language: "ru",
     notificationMode: "all",
@@ -47,7 +49,7 @@ function dedupeLimited(values: string[], limit: number): string[] {
 }
 
 function normalizePendingAction(value: PendingActionState | null | undefined): PendingActionState | null {
-  if (!value || (value.type !== "new-chat" && value.type !== "search")) {
+  if (!value || !["new-chat", "search", "rename", "goal", "section", "plan", "skill", "review", "find-message", "find-action", "budget"].includes(value.type)) {
     return null;
   }
 
@@ -57,6 +59,7 @@ function normalizePendingAction(value: PendingActionState | null | undefined): P
   }
 
   return {
+    ...value,
     createdAt: new Date(createdAt).toISOString(),
     type: value.type
   };
@@ -76,6 +79,13 @@ function normalizeProfileId(value: string | null | undefined): ProfileId {
 
 function normalizeChatState(state: Partial<PersistedChatState> | null | undefined, maxRecents: number): PersistedChatState {
   return {
+    execution: state?.execution === "interactive" || state?.execution === "cli" ? state.execution : "auto",
+    access: state?.access === "workspace-write" ? state.access : "read-only",
+    model: typeof state?.model === "string" && /^[\w.-]+$/.test(state.model) ? state.model : null,
+    effort: typeof state?.effort === "string" && /^[a-z]+$/.test(state.effort) ? state.effort : null,
+    tier: typeof state?.tier === "string" && /^[\w-]+$/.test(state.tier) ? state.tier : null,
+    webSearch: state?.webSearch && ["disabled", "cached", "live"].includes(state.webSearch) ? state.webSearch : "default",
+    replySize: state?.replySize && [1000, 1800, 2800, 3500].includes(state.replySize) ? state.replySize : 2800,
     favoriteThreadIds: dedupeLimited(Array.isArray(state?.favoriteThreadIds) ? state.favoriteThreadIds : [], maxRecents),
     language: normalizeLanguage(state?.language),
     notificationMode: normalizeNotificationMode(state?.notificationMode),
@@ -168,11 +178,14 @@ export class TelegramBotStore {
     });
   }
 
-  async setPendingAction(chatId: number, type: PendingActionState["type"] | null): Promise<PersistedChatState> {
+  async setPendingAction(chatId: number, type: PendingActionState["type"] | null, value?: string): Promise<PersistedChatState> {
     return this.updateChatState(chatId, (state) => {
       state.pendingAction = type
         ? {
             createdAt: new Date().toISOString(),
+            project: state.selectedProjectPath,
+            threadId: state.selectedThreadId,
+            value,
             type
           }
         : null;
@@ -254,6 +267,7 @@ export class TelegramBotStore {
     const key = String(chatId);
     const existing = this.state.chatStates[key];
     if (existing) {
+      existing.pendingAction = normalizePendingAction(existing.pendingAction);
       return existing;
     }
 
@@ -262,9 +276,16 @@ export class TelegramBotStore {
     return created;
   }
 
-  private async save(): Promise<void> {
-    const temporaryPath = `${this.filePath}.tmp`;
-    await fs.writeFile(temporaryPath, JSON.stringify(this.state, null, 2), "utf8");
-    await fs.rename(temporaryPath, this.filePath);
+  private saving = Promise.resolve();
+
+  private save(): Promise<void> {
+    const serialized = JSON.stringify(this.state, null, 2);
+    const writing = this.saving.then(async () => {
+      const temporaryPath = this.filePath + ".tmp";
+      await fs.writeFile(temporaryPath, serialized, "utf8");
+      await fs.rename(temporaryPath, this.filePath);
+    });
+    this.saving = writing.catch(() => {});
+    return writing;
   }
 }

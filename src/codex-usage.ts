@@ -15,6 +15,21 @@ export interface CodexUsageSnapshot {
   secondary: CodexUsageWindow | null;
 }
 
+type LiveWindow = { resetsAt: number | null; usedPercent: number; windowDurationMins: number | null };
+type LiveLimits = { limitId: string | null; planType: string | null; primary: LiveWindow | null; secondary: LiveWindow | null };
+
+export function liveUsage(limits?: LiveLimits): CodexUsageSnapshot | null {
+  const convert = (window: LiveWindow | null) => window && window.resetsAt && window.windowDurationMins
+    ? { resetsAt: new Date(window.resetsAt * 1000).toISOString(),
+        usedPercent: window.usedPercent, windowMinutes: window.windowDurationMins }
+    : null;
+  if (!limits) return null;
+  const primary = convert(limits.primary);
+  const secondary = convert(limits.secondary);
+  if (!primary && !secondary) return null;
+  return { primary, secondary, capturedAt: new Date().toISOString(), limitId: limits.limitId, planType: limits.planType };
+}
+
 interface CachedSnapshot {
   mtimeMs: number;
   snapshot: CodexUsageSnapshot | null;

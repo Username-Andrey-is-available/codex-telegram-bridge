@@ -38,10 +38,20 @@ export type LanguageCode = "ru" | "en";
 
 export interface PendingActionState {
   createdAt: string;
-  type: "new-chat" | "search";
+  type: "new-chat" | "search" | "rename" | "goal" | "section" | "plan" | "skill" | "review" | "find-message" | "find-action" | "budget";
+  threadId?: string | null;
+  project?: string | null;
+  value?: string;
 }
 
 export interface PersistedChatState {
+  execution: "auto" | "interactive" | "cli";
+  access: "read-only" | "workspace-write";
+  model: string | null;
+  effort: string | null;
+  tier: string | null;
+  webSearch: "default" | "disabled" | "cached" | "live";
+  replySize: number;
   favoriteThreadIds: string[];
   language: LanguageCode;
   notificationMode: NotificationMode;

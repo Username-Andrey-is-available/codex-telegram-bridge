@@ -19,13 +19,15 @@ This is designed for personal self-hosting. Every user should create their own T
 
 The bridge runs locally on the same Windows machine where Codex Desktop is installed.
 
-- Telegram messages come into this local bridge.
-- The bridge checks that the sender matches your configured Telegram account.
-- For active desktop-owned conversations, the bridge sends prompts through Codex Desktop IPC.
-- For new chats or chats that are not currently owned by an open Codex window, the bridge uses local `codex exec` / `codex exec resume`.
-- New Codex messages are mirrored back into Telegram by reading local session files.
+- The bridge accepts private messages and button presses from the configured account.
+- Auto mode first uses Desktop IPC for eligible open chats. Desktop retains its own model and permissions. New chats, images and chats with no Desktop owner use the local [Codex App Server](https://learn.chatgpt.com/docs/app-server) over stdio.
+- Interactive mode sends prompts to the App Server directly. Follow-up messages steer the current task. Codex questions and supported single-use approvals appear in Telegram. Unanswered requests expire after ten minutes. Secret questions and extended permissions are skipped or declined.
+- CLI mode uses `codex exec` and `codex exec resume` for standard prompts. It has no interactive approvals.
+- The bridge mirrors replies from local session files or the active App Server connection. It does not open a listening port.
 
-Nothing here is a hosted SaaS. Your machine is the server.
+Local tasks start with read-only file access. **More → Settings → Codex → File access** lets you opt into workspace edits. This setting persists across selected projects and switches to interactive mode. Review any one-time approval carefully. Uploading files still saves them in the project.
+
+The advanced menus use APIs available in recent local Codex builds. Support depends on the installed executable, account and enabled features. This bridge does not control Desktop windows, sign-in, plugin installation, or scheduled automations.
 
 ## Features
 
@@ -76,20 +78,12 @@ In Telegram:
 
 Copy `.env.example` to `.env`.
 
-Fill at least these values:
+Set `BOT_TOKEN` and one of the following account identifiers.
 
-- `BOT_TOKEN`
-- `ALLOWED_TELEGRAM_USERNAME`
-  Example: if your Telegram handle is `@example_user`, set `ALLOWED_TELEGRAM_USERNAME=example_user`
+- `ALLOWED_TELEGRAM_USER_ID` is the recommended numeric account ID. It takes precedence if both values are present.
+- `ALLOWED_TELEGRAM_USERNAME` is a fallback without the `@` prefix. A username can change or move to another account.
 
-You can also lock the bot to your numeric Telegram user ID:
-
-- `ALLOWED_TELEGRAM_USER_ID`
-
-Recommended behavior:
-
-- set `ALLOWED_TELEGRAM_USERNAME`
-- optionally also set `ALLOWED_TELEGRAM_USER_ID` for stricter access control
+Set `PROJECTS_ROOT` to the folder containing the projects you want to browse. If necessary, set `CODEX_CLI_PATH` to an executable that supports `app-server`.
 
 Important notes:
 
@@ -155,6 +149,25 @@ npm run pack:release
 
 ## Bot Commands
 
+The home card has four buttons, **Projects**, **Chats**, **New chat** and **More**.
+Use `/where` → **Details** for paths, thread ID and connection information.
+Use `/last` to read the previous reply after switching chats.
+
+Long Codex replies appear as one message with **← / →** page buttons. Short replies
+are shown in full. Headings, bold text, inline code, code blocks and web links use
+Telegram HTML formatting. Each page has balanced formatting, including code blocks
+that span several pages. Attached files are sent once, independently of navigation.
+Saved pages live in `data/reply-pages/` and remain usable after a bot restart.
+Deleting these files removes navigation for the corresponding old messages; use
+**Last reply** to load a fresh copy. Pages are retained until manually removed.
+
+Run `npm run check` and `npm test` to build and test offline. The tests use simulated Telegram and Codex calls.
+
+- `/menu` returns home, `/more` opens the second level and `/find` searches for a feature in Russian or English
+- `/settings`, `/model` and `/skills` open the corresponding menus
+- `/history` and `/goal` open the current thread's history and goal
+- `/git`, `/plan` and `/review` open tools for the selected project
+- `/stop` interrupts the current task, `/cancel` cancels a menu prompt and `/help` opens the guide
 - `/start` opens the main menu
 - `/projects` shows projects
 - `/chats` shows chats for the selected project
@@ -167,20 +180,24 @@ npm run pack:release
 - `/search <text>` searches local projects and chats
 - `/new <text>` creates a new chat in the selected project
 
-## Main Buttons
+## Inside More
 
-- `Projects`
-- `Chats`
-- `New chat`
-- `Recents`
-- `Favorites`
-- `Search`
-- `Settings`
-- `Usage`
-- `Status`
-- `Where`
-- `Interrupt`
-- `Panic`
+| Menu | Available actions |
+| --- | --- |
+| Library | Recent and favorite items, project and chat search, archive recovery, sections and refresh |
+| Current chat | Last reply, paged text history, message search, goals and token budgets, task progress and current diff |
+| Current chat → Manage | Rename, fork, move into a section, favorite, compact context or archive with confirmation |
+| Project | Pin the project, run a skill, start a read-only Plan task, review uncommitted changes, a branch, a commit or custom instructions |
+| Project → Git | Inspect status, recent commits, branches, worktrees, tracked changes and diff against HEAD |
+| Settings → Codex | Model, reasoning effort, speed, profile, file access, web search and execution mode |
+| Settings → Replies & language | Russian or English, notifications, reply page size |
+| Settings → Tools | Run installed skills and inspect installed apps, plugins, MCP servers and hooks |
+| Status & help | Desktop connection, live usage with a local fallback, paths, quick guide and reset |
+| Find a feature | Find the right menu by keyword without starting a task |
+
+Lists show at most five entries per page. Reopen old menus after a restart. Reply page navigation is saved separately.
+Plan, review, compaction and explicit skills use App Server regardless of the standard prompt route.
+Choosing another project or chat is blocked while a managed local task is running.
 
 ## Important Environment Variables
 
@@ -232,7 +249,7 @@ npm run pack:release
   Stores bot-side local state such as selected project/chat, favorites, language, and settings
 
 - `logs/bot.log`
-  Runtime log file
+  Runtime log file. Older versions could log message text. Keep logs and saved reply pages private.
 
 - `<project>/.tg-codex/uploads/...`
   Saved Telegram files, images, and voice messages
@@ -245,7 +262,7 @@ Telegram-to-Codex:
 - image files sent as documents are also treated as image inputs when possible
 - regular documents are saved locally and forwarded to Codex as local file paths
 - voice messages are saved locally, transcribed with local FFmpeg + whisper.cpp, and forwarded to Codex with both the transcript and local audio path
-- when an open Codex Desktop IPC chat receives an image, the bridge resumes that chat through the local Codex CLI so Codex receives the image content, not only the path
+- in Auto mode the bridge uses App Server to submit images as local image inputs
 
 Voice transcription setup:
 
@@ -267,7 +284,7 @@ Codex-to-Telegram:
 - markdown image links such as `![preview](D:\project\image.png)` are uploaded as photos
 - markdown file links such as `[report](D:\project\report.pdf)` are uploaded as documents
 - explicit lines such as `telegram-file: D:\project\report.pdf`, `telegram-image: D:\project\image.png`, or `telegram-voice: D:\project\voice.ogg` are supported
-- outgoing files are only uploaded when they are inside the currently selected project
+- outgoing files must resolve inside the selected project. The bridge skips `.env` files and `.env.*` variants
 
 ## Security, Privacy, and Risk
 
@@ -286,7 +303,7 @@ Understand these risks before using it:
 Recommended safety practices:
 
 - use your own private bot, never a shared one
-- restrict the bot with both username and numeric Telegram user ID when possible
+- use a numeric Telegram user ID when possible
 - rotate your token immediately if it was ever exposed
 - keep Codex approval/sandbox settings at a level you trust
 - use the bridge only on machines and workspaces you control

@@ -68,6 +68,8 @@ export interface TelegramInlineKeyboardMarkup {
 export type InlineKeyboardMarkup = TelegramInlineKeyboardMarkup;
 
 export interface SendMessageOptions {
+  parse_mode?: "HTML";
+  link_preview_options?: { is_disabled: boolean };
   reply_markup?: TelegramInlineKeyboardMarkup;
 }
 
@@ -80,7 +82,7 @@ interface AnswerCallbackQueryOptions {
   text?: string;
 }
 
-interface EditMessageTextOptions {
+interface EditMessageTextOptions extends SendMessageOptions {
   chat_id: number;
   message_id: number;
   reply_markup?: TelegramInlineKeyboardMarkup;
@@ -158,18 +160,29 @@ export default class TelegramBot {
     return true;
   }
 
+  async privateUsername(chatId: number): Promise<string | null> {
+    const chat = await this.callApi<TelegramChat & { username?: string }>("getChat", { chat_id: chatId });
+    return chat.type === "private" && chat.id === chatId ? chat.username ?? null : null;
+  }
+
   async deleteWebHook(): Promise<boolean> {
     await this.callApi("deleteWebhook");
     return true;
   }
 
   async editMessageText(text: string, options: EditMessageTextOptions): Promise<boolean> {
-    await this.callApi("editMessageText", {
-      chat_id: options.chat_id,
-      message_id: options.message_id,
-      reply_markup: options.reply_markup,
-      text
-    });
+    try {
+      await this.callApi("editMessageText", {
+        chat_id: options.chat_id,
+        message_id: options.message_id,
+        parse_mode: options.parse_mode,
+        link_preview_options: options.link_preview_options,
+        reply_markup: options.reply_markup,
+        text
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("message is not modified")) throw error;
+    }
 
     return true;
   }
@@ -189,6 +202,8 @@ export default class TelegramBot {
   async sendMessage(chatId: number, text: string, options: SendMessageOptions = {}): Promise<Message> {
     return this.callApi<Message>("sendMessage", {
       chat_id: chatId,
+      parse_mode: options.parse_mode,
+      link_preview_options: options.link_preview_options,
       reply_markup: options.reply_markup,
       text
     });
@@ -262,13 +277,9 @@ export default class TelegramBot {
       signal
     });
 
-    if (!response.ok) {
-      throw new Error(`Telegram API ${method} failed with HTTP ${response.status}.`);
-    }
-
-    const result = (await response.json()) as TelegramApiResponse<T>;
-    if (!result.ok) {
-      throw new Error(result.description ? `Telegram API ${method}: ${result.description}` : `Telegram API ${method} failed.`);
+    const result = (await response.json().catch(() => null)) as TelegramApiResponse<T> | null;
+    if (!response.ok || !result?.ok) {
+      throw new Error(result?.description ? `Telegram API ${method}: ${result.description}` : `Telegram API ${method} failed with HTTP ${response.status}.`);
     }
 
     return result.result;
@@ -312,10 +323,12 @@ export default class TelegramBot {
   }
 
   private async dispatchCallbackQuery(query: CallbackQuery): Promise<void> {
+    if (query.message?.chat.type !== "private" || query.message.chat.id !== query.from?.id) return;
     this.emitter.emit("callback_query", query);
   }
 
   private async dispatchMessage(message: Message): Promise<void> {
+    if (message.chat.type !== "private" || message.chat.id !== message.from?.id) return;
     this.emitter.emit("message", message);
 
     if (!message.text) {

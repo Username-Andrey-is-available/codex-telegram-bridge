@@ -1,15 +1,20 @@
 import crypto from "node:crypto";
+import { AppServer, withServer } from "./app-server";
+import { button, ControlPanel } from "./control-panel";
+import { InteractiveTask, Task } from "./interactive";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TelegramBotStore } from "./bot-store";
 import { CodexCliBridge, CodexCliRun } from "./codex-cli";
-import { CodexUsageReader } from "./codex-usage";
+import { CodexUsageReader, liveUsage } from "./codex-usage";
 import { AppConfig } from "./config";
 import { CodexIpcClient } from "./codex-ipc";
 import { CodexSessionStore, SessionFileTailer } from "./codex-sessions";
 import { notificationModeLabel, profileLabel, t, usageWindowLabel } from "./i18n";
 import { isSameOrParentPath, normalizePath } from "./path-utils";
+import { escapeHtml, formatReplyPages } from "./message-format";
+import { ReplyPageStore, SavedReplyPages } from "./reply-pages";
 import TelegramBot, {
   CallbackQuery,
   InlineKeyboardButton,
@@ -22,6 +27,7 @@ import { AssistantMessage, LanguageCode, NotificationMode, ProfileId, ThreadInfo
 import { LocalVoiceTranscriber, VoiceTranscriptionResult } from "./voice-transcriber";
 
 interface ActiveCliRunState {
+  started: number;
   run: CodexCliRun;
   threadId: string | null;
 }
@@ -38,6 +44,8 @@ interface OutgoingTelegramAttachment {
 }
 
 export class TelegramCodexBridge {
+  private readonly panel: ControlPanel;
+  private readonly interactive = new Map<number, InteractiveTask>();
   private readonly activeCliRunsByChatId = new Map<number, ActiveCliRunState>();
   private readonly bot: TelegramBot;
   private readonly cliBridge: CodexCliBridge;
@@ -47,6 +55,7 @@ export class TelegramCodexBridge {
   private readonly projectKeyByPath = new Map<string, string>();
   private readonly sessions: CodexSessionStore;
   private readonly store: TelegramBotStore;
+  private readonly replyPages: ReplyPageStore;
   private readonly tailersByChatId = new Map<number, SessionFileTailer>();
   private readonly usageReader: CodexUsageReader;
   private readonly voiceTranscriber: LocalVoiceTranscriber;
@@ -54,11 +63,24 @@ export class TelegramCodexBridge {
 
   constructor(config: AppConfig) {
     this.config = config;
+    this.store = new TelegramBotStore(config.dataDir, config.maxRecents);
+    this.panel = new ControlPanel({
+      config, store: this.store,
+      busy: chat => this.isBusy(chat),
+      task: chat => this.interactive.get(chat),
+      stopAction: (chat, threadId) => this.stopAction(chat, threadId),
+      start: (chat, task) => this.startInteractive(chat, task),
+      screen: (chat, messageId, html, rows) => this.sendOrEditMessage(chat, html,
+        { messageId, parse_mode: "HTML", reply_markup: { inline_keyboard: rows } }),
+      report: (chat, title, text) => this.sendLongMessage(chat, text, title, false),
+      home: (chat, mid, notice) => this.renderMainMenu(chat, mid, notice),
+      select: (chat, id) => this.panelSelect(chat, id)
+    });
     this.bot = new TelegramBot(config.botToken, { polling: false });
     this.cliBridge = new CodexCliBridge(config.codexCliPath);
     this.ipcClient = new CodexIpcClient(config.codexIpcPipe);
     this.sessions = new CodexSessionStore(config.codexHome);
-    this.store = new TelegramBotStore(config.dataDir, config.maxRecents);
+    this.replyPages = new ReplyPageStore(config.dataDir);
     this.usageReader = new CodexUsageReader(config.codexHome);
     this.voiceTranscriber = new LocalVoiceTranscriber({
       dataDir: config.dataDir,
@@ -69,6 +91,81 @@ export class TelegramCodexBridge {
       timeoutMs: config.voiceTranscriptionTimeoutMs,
       useGpu: config.voiceTranscriptionUseGpu
     });
+  }
+
+  private stopAction(chat: number, threadId: string | null): string {
+    const run = this.interactive.get(chat) ?? this.activeCliRunsByChatId.get(chat);
+    return run ? "stop:local:" + run.started : "stop:desktop:" + threadId;
+  }
+
+  private async localized(chat: number, ru: string, en: string): Promise<string> {
+    return (await this.store.getChatState(chat)).language === "ru" ? ru : en;
+  }
+
+  private isBusy(chat: number): boolean {
+    return this.activeCliRunsByChatId.has(chat) || this.interactive.has(chat);
+  }
+
+  private async panelSelect(chat: number, id: string | null): Promise<void> {
+    await this.sessions.refresh();
+    if (id) {
+      const thread = await this.waitForThread(id);
+      if (!thread?.cwd || !isSameOrParentPath(this.config.projectsRoot, thread.cwd)) throw new Error("Chat unavailable.");
+      await this.selectThread(chat, id);
+    } else {
+      await this.stopTailer(chat);
+      const state = await this.store.getChatState(chat);
+      if (state.selectedProjectPath) await this.store.setSelectedProject(chat, state.selectedProjectPath);
+      else await this.store.clearSelection(chat);
+      await this.renderMainMenu(chat);
+    }
+  }
+
+  private async startInteractive(chat: number, task: Task, create = false): Promise<void> {
+    const state = await this.store.getChatState(chat);
+    const cwd = state.selectedProjectPath;
+    const threadId = create ? null : state.selectedThreadId;
+    const ru = state.language === "ru";
+    if (!cwd || !isSameOrParentPath(this.config.projectsRoot, cwd)) throw new Error(t(state.language, "card.choose"));
+    if (this.isBusy(chat)) throw new Error(t(state.language, "card.busy"));
+    const server = new AppServer(this.config.codexCliPath, cwd);
+    const run = new InteractiveTask(server, state, {
+      selected: async id => {
+        if (id !== state.selectedThreadId) await this.store.setSelectedThread(chat, id, cwd);
+        await this.sessions.refresh();
+      },
+      message: async (text, commentary) => {
+        const current = await this.store.getChatState(chat);
+        if (current.selectedThreadId !== run.activeThread || current.notificationMode === "mute" ||
+            (commentary && current.notificationMode === "final")) return;
+        const heading = t(current.language, commentary ? "reply.commentary" : "reply.title");
+        await this.sendAssistantMessage(chat, text, cwd, heading);
+      },
+      notice: async (text, rows) => {
+        await this.bot.sendMessage(chat, text, { reply_markup: rows?.length ? { inline_keyboard: rows } : undefined });
+      },
+      finished: async () => {
+        if (this.interactive.get(chat) !== run) return;
+        this.interactive.delete(chat);
+        await this.sessions.refresh();
+        const current = await this.store.getChatState(chat);
+        if (current.selectedThreadId) {
+          const thread = await this.sessions.getThread(current.selectedThreadId);
+          if (thread && !this.isBusy(chat)) await this.startTailer(chat, thread);
+        }
+      }
+    });
+    this.interactive.set(chat, run);
+    await this.stopTailer(chat);
+    try {
+      await this.bot.sendMessage(chat, ru ? "⏳ Запускаю Codex…" : "⏳ Starting Codex…", { reply_markup: { inline_keyboard: [[
+        button("ui:task", ru ? "Ход работы" : "Progress"), button(this.stopAction(chat, threadId), t(state.language, "interrupt"))
+      ]] } });
+    } catch (error) {
+      await run.stop();
+      throw error;
+    }
+    await run.start(cwd, threadId, task);
   }
 
   async start(): Promise<void> {
@@ -85,6 +182,22 @@ export class TelegramCodexBridge {
     this.bot.on("webhook_error", (error) => {
       const message = error instanceof Error ? error.stack || error.message : String(error);
       process.stderr.write(`[telegram webhook error] ${message}\n`);
+    });
+
+    this.bot.onText(/^\/(menu|settings|more|find|history|model|skills|git|goal|plan|review|stop|cancel|help)(?:@\w+)?$/i, message => {
+      if (!this.isAuthorized(message.from)) return;
+      const chat = message.chat.id;
+      const command = message.text!.split("@")[0].slice(1).toLowerCase();
+      const actions: Record<string, string> = { find: "actions", settings: "settings", history: "history", model: "models", skills: "catalog:skills",
+        git: "git", goal: "goal", review: "review", plan: "plan", more: "more", help: "help" };
+      void (async () => {
+        if (command === "stop") return this.handleInterrupt(chat);
+        if (command === "menu" || command === "cancel") {
+          await this.store.setPendingAction(chat, null);
+          return this.renderMainMenu(chat);
+        }
+        return this.panel.open(chat, "ui:" + actions[command]);
+      })().catch(error => this.handleHandlerError(chat, error));
     });
 
     this.bot.onText(/^\/start(?:@\w+)?(?:\s+.*)?$/i, (message) => {
@@ -141,12 +254,6 @@ export class TelegramCodexBridge {
     });
 
     this.bot.on("message", (message) => {
-      const username = message.from?.username || "";
-      const preview = message.text || message.caption || "";
-      process.stdout.write(
-        `[telegram update] chat=${message.chat.id} from=${message.from?.id ?? "unknown"} username=${username || "<empty>"} text=${JSON.stringify(preview)}\n`
-      );
-
       if (message.text?.startsWith("/")) {
         return;
       }
@@ -181,11 +288,15 @@ export class TelegramCodexBridge {
     const selectedThread = state.selectedThreadId ? await this.sessions.getThread(state.selectedThreadId) : null;
     const projectPath = selectedThread?.cwd || state.selectedProjectPath;
 
-    if (!projectPath) {
-      await this.bot.sendMessage(chatId, "First choose a project. Then you can send a file, photo, or voice message and I will drop it into that workspace.");
+    if (!projectPath || !isSameOrParentPath(this.config.projectsRoot, projectPath)) {
+      await this.bot.sendMessage(chatId, t(state.language, "card.choose"));
       return;
     }
 
+    if (state.pendingAction && !["search", "new-chat"].includes(state.pendingAction.type)) {
+      await this.bot.sendMessage(chatId, state.language === "ru" ? "Ожидаю текст. Отмена — /cancel" : "Waiting for text. Use /cancel to cancel.");
+      return;
+    }
     const saved = await this.saveTelegramAttachment(message, projectPath);
     const voiceTranscription = saved.kind === "voice" ? await this.voiceTranscriber.transcribe(saved.filePath) : null;
     const prompt = buildAttachmentPrompt(saved.filePath, saved.kind, saved.originalName, message.caption || null, voiceTranscription);
@@ -193,7 +304,7 @@ export class TelegramCodexBridge {
 
     if (state.pendingAction?.type === "search") {
       await this.store.setPendingAction(chatId, null);
-      await this.bot.sendMessage(chatId, "Search mode was cancelled because you sent an attachment. I will forward it to Codex instead.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Поиск отменён. Отправляю вложение в Codex.", "Search mode was cancelled because you sent an attachment. I will forward it to Codex instead."));
     }
 
     if (state.pendingAction?.type === "new-chat" || !state.selectedThreadId) {
@@ -203,7 +314,7 @@ export class TelegramCodexBridge {
     }
 
     if (!selectedThread) {
-      await this.bot.sendMessage(chatId, "The selected chat is no longer available. Refresh and select it again.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Чат недоступен. Обнови список и выбери чат заново.", "The selected chat is no longer available. Refresh and select it again."));
       return;
     }
 
@@ -211,7 +322,7 @@ export class TelegramCodexBridge {
   }
 
   private async handleCallbackQuery(query: CallbackQuery): Promise<void> {
-    if (!this.isAuthorized(query.from)) {
+    if (!this.isAuthorized(query.from) || query.message?.chat.type !== "private" || query.message.chat.id !== query.from?.id) {
       if (query.id) {
         await this.bot.answerCallbackQuery(query.id, { text: "Access denied." });
       }
@@ -226,46 +337,82 @@ export class TelegramCodexBridge {
     try {
       const data = query.data;
 
-      if (data === "noop") {
+      const mid = query.message?.message_id;
+      if (data.startsWith("answer:")) {
+        const [, key, index] = data.split(":");
+        const valid = this.interactive.get(chatId)?.answer(key, Number(index));
+        const lang = (await this.store.getChatState(chatId)).language;
+        const result = valid ? (lang === "ru" ? "Ответ принят" : "Answered") : (lang === "ru" ? "Запрос уже закрыт" : "Request closed");
+        await this.bot.answerCallbackQuery(query.id, { text: result });
+        if (valid && mid) await this.bot.editMessageText("✓ " + result, { chat_id: chatId, message_id: mid });
+        return;
+      }
+      if (data.startsWith("ui:") || data === "settings") {
+        await this.bot.answerCallbackQuery(query.id).catch(() => {});
+        try {
+          await this.panel.open(chatId, data === "settings" ? "ui:settings" : data, mid);
+        } catch (error) { await this.handleHandlerError(chatId, error); }
+        return;
+      }
+      if (data === "chats" || data.startsWith("projects:") || data === "reply-menu") {
+        await this.store.setPendingAction(chatId, null);
+      }
+      if (data === "chats") {
+        const current = await this.store.getChatState(chatId);
+        if (!current.selectedProjectPath) await this.renderProjects(chatId, 0, mid);
+        else await this.renderThreads(chatId, this.getProjectKey(current.selectedProjectPath), 0, mid);
+      } else if (data.startsWith("reply:")) {
+        await this.handleReplyPage(query);
+        return;
+      } else if (data === "noop") {
         // Marker button.
       } else if (data === "menu") {
         await this.store.setPendingAction(chatId, null);
         await this.renderMainMenu(chatId, query.message?.message_id);
+      } else if (data === "reply-menu") {
+        await this.renderMainMenu(chatId);
       } else if (data === "last") {
         await this.sendLastReply(chatId);
       } else if (data === "refresh") {
         await this.refreshState(chatId);
-        await this.renderMainMenu(chatId, query.message?.message_id, "Lists refreshed.");
+        await this.renderMainMenu(chatId, query.message?.message_id, await this.localized(chatId, "Списки обновлены.", "Lists refreshed."));
       } else if (data === "status") {
         await this.sendStatus(chatId);
       } else if (data === "where") {
-        await this.sendWhere(chatId);
+        await this.sendWhere(chatId, query.message?.message_id);
+      } else if (data === "details") {
+        await this.sendDetails(chatId, query.message?.message_id);
       } else if (data === "panic") {
-        await this.resetChatState(chatId, "Everything was reset for this Telegram chat.");
-      } else if (data === "interrupt") {
+        await this.resetChatState(chatId, await this.localized(chatId, "Выбор проекта и чата сброшен. Настройки сохранены.", "Everything was reset for this Telegram chat."));
+      } else if (data === "interrupt" || data.startsWith("stop:")) {
+        const state = await this.store.getChatState(chatId);
+        if (data !== this.stopAction(chatId, state.selectedThreadId)) {
+          await this.bot.answerCallbackQuery(query.id, { text: state.language === "ru" ? "Открой текущую задачу заново." : "Reopen the current task." });
+          return;
+        }
         await this.handleInterrupt(chatId);
       } else if (data === "recents") {
-        await this.renderRecents(chatId, query.message?.message_id);
+        await this.renderLibrary(chatId, false, mid);
       } else if (data === "favorites") {
-        await this.renderFavorites(chatId, query.message?.message_id);
+        await this.renderLibrary(chatId, true, mid);
       } else if (data === "search") {
         await this.store.setPendingAction(chatId, "search");
-        await this.sendOrEditMessage(chatId, "Send a search query. I will look through local projects and Codex chats.", {
+        const lang = (await this.store.getChatState(chatId)).language;
+        await this.sendOrEditMessage(chatId, t(lang, "search.ask"), {
           messageId: query.message?.message_id,
           reply_markup: {
-            inline_keyboard: [[{ callback_data: "menu", text: "Back" }]]
+            inline_keyboard: [[button("ui:library", t(lang, "back"))]]
           }
         });
       } else if (data === "newchat") {
         await this.prepareNewChat(chatId, query.message?.message_id);
-      } else if (data === "settings") {
-        await this.renderSettingsMenu(chatId, query.message?.message_id);
+
       } else if (data === "language") {
         await this.renderLanguageMenu(chatId, query.message?.message_id);
       } else if (data.startsWith("language:set:")) {
         const language = normalizeLanguageCode(data.slice("language:set:".length));
         await this.store.setLanguage(chatId, language);
-        await this.renderSettingsMenu(chatId, query.message?.message_id, t(language, "language.changed"));
+        await this.panel.open(chatId, "ui:display", mid);
       } else if (data === "usage") {
         await this.sendUsage(chatId);
       } else if (data === "notify") {
@@ -273,19 +420,13 @@ export class TelegramCodexBridge {
       } else if (data.startsWith("notify:set:")) {
         const mode = normalizeNotificationMode(data.slice("notify:set:".length));
         await this.store.setNotificationMode(chatId, mode);
-        const state = await this.store.getChatState(chatId);
-        await this.renderMainMenu(chatId, query.message?.message_id, t(state.language, "notify.changed", {
-          mode: notificationModeLabel(state.language, mode)
-        }));
+        await this.panel.open(chatId, "ui:display", mid);
       } else if (data === "profile") {
         await this.renderProfileMenu(chatId, query.message?.message_id);
       } else if (data.startsWith("profile:set:")) {
         const profileId = normalizeProfileId(data.slice("profile:set:".length));
-        await this.store.setProfileId(chatId, profileId);
-        const state = await this.store.getChatState(chatId);
-        await this.renderMainMenu(chatId, query.message?.message_id, t(state.language, "profile.changed", {
-          profile: profileLabel(state.language, profileId)
-        }));
+        await this.store.updateChatState(chatId, state => { state.profileId = profileId; state.effort = null; });
+        await this.panel.open(chatId, "ui:engine", mid);
       } else if (data === "pinproj") {
         await this.togglePinnedProject(chatId, query.message?.message_id);
       } else if (data === "favthread") {
@@ -329,21 +470,23 @@ export class TelegramCodexBridge {
   }
 
   private async handleInterrupt(chatId: number): Promise<void> {
+    const task = this.interactive.get(chatId);
+    if (task) return task.stop();
     const activeCliRun = this.activeCliRunsByChatId.get(chatId);
     if (activeCliRun) {
       activeCliRun.run.interrupt();
-      await this.bot.sendMessage(chatId, "Active local Codex CLI run was interrupted.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Локальная задача CLI остановлена.", "Active local Codex CLI run was interrupted."));
       return;
     }
 
     const state = await this.store.getChatState(chatId);
     if (!state.selectedThreadId) {
-      await this.bot.sendMessage(chatId, "Chat is not selected yet. Pick a project and a chat first.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Сначала выбери проект и чат.", "Chat is not selected yet. Pick a project and a chat first."));
       return;
     }
 
     await this.ipcClient.interruptTurn(state.selectedThreadId);
-    await this.bot.sendMessage(chatId, "Interrupt signal sent to the selected Codex chat.");
+    await this.bot.sendMessage(chatId, await this.localized(chatId, "Запрос на остановку отправлен в Codex.", "Interrupt signal sent to the selected Codex chat."));
   }
 
   private async handleLastCommand(chatId: number, from?: User): Promise<void> {
@@ -381,6 +524,11 @@ export class TelegramCodexBridge {
     }
 
     const state = await this.store.getChatState(chatId);
+    const task = this.interactive.get(chatId);
+    if (!state.pendingAction && task?.answerText(trimmed)) return;
+    if (state.pendingAction && !["search", "new-chat"].includes(state.pendingAction.type)) {
+      return this.panel.input(chatId, state, trimmed);
+    }
     if (state.pendingAction?.type === "search") {
       await this.store.setPendingAction(chatId, null);
       await this.performSearch(chatId, trimmed);
@@ -393,19 +541,20 @@ export class TelegramCodexBridge {
       return;
     }
 
+    if (task && task.activeThread === state.selectedThreadId) return task.steer({ prompt: trimmed });
     if (!state.selectedThreadId) {
       if (state.selectedProjectPath) {
         await this.startNewChat(chatId, trimmed, []);
         return;
       }
 
-      await this.bot.sendMessage(chatId, "First choose a project. After that, plain text can create a new chat or continue the selected one.");
+      await this.bot.sendMessage(chatId, t(state.language, "card.choose"));
       return;
     }
 
     const thread = await this.sessions.getThread(state.selectedThreadId);
     if (!thread) {
-      await this.bot.sendMessage(chatId, "The selected Codex chat was not found. Refresh and select it again.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Чат недоступен. Обнови список и выбери чат заново.", "The selected Codex chat was not found. Refresh and select it again."));
       return;
     }
 
@@ -418,7 +567,7 @@ export class TelegramCodexBridge {
       return;
     }
 
-    await this.resetChatState(chatId, "Everything was reset for this Telegram chat.");
+    await this.resetChatState(chatId, await this.localized(chatId, "Выбор проекта и чата сброшен. Настройки сохранены.", "Everything was reset for this Telegram chat."));
   }
 
   private async handleProjectsCommand(chatId: number, from?: User): Promise<void> {
@@ -437,7 +586,7 @@ export class TelegramCodexBridge {
     }
 
     await this.refreshState(chatId);
-    await this.renderMainMenu(chatId, undefined, "Lists refreshed.");
+    await this.renderMainMenu(chatId, undefined, await this.localized(chatId, "Списки обновлены.", "Lists refreshed."));
   }
 
   private async handleSearchCommand(chatId: number, from: User | undefined, query: string | null): Promise<void> {
@@ -452,7 +601,7 @@ export class TelegramCodexBridge {
     }
 
     await this.store.setPendingAction(chatId, "search");
-    await this.bot.sendMessage(chatId, "Send a search query and I will look through local projects and Codex chats.");
+    await this.bot.sendMessage(chatId, t((await this.store.getChatState(chatId)).language, "search.ask"));
   }
 
   private async handleStart(chatId: number, from?: User): Promise<void> {
@@ -461,7 +610,7 @@ export class TelegramCodexBridge {
       return;
     }
 
-    const state = await this.store.getChatState(chatId);
+    const state = await this.store.setPendingAction(chatId, null);
     if (state.selectedThreadId) {
       const thread = await this.sessions.getThread(state.selectedThreadId);
       if (thread) {
@@ -502,13 +651,14 @@ export class TelegramCodexBridge {
   private async prepareNewChat(chatId: number, messageId?: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
+    if (this.isBusy(chatId)) return this.panel.open(chatId, "ui:task", messageId);
     if (!state.selectedProjectPath) {
       await this.renderProjects(chatId, 0, messageId);
       return;
     }
 
     await this.store.setPendingAction(chatId, "new-chat");
-    await this.sendOrEditMessage(chatId, `Send the first message for a new Codex chat in:\n${state.selectedProjectPath}`, {
+    await this.sendOrEditMessage(chatId, (lang === "ru" ? "Отправь первое сообщение нового чата." : "Send the first message of the new chat.") + "\n📁 " + path.basename(state.selectedProjectPath), {
       messageId,
       reply_markup: {
         inline_keyboard: [[{ callback_data: "menu", text: t(lang, "back") }]]
@@ -518,47 +668,34 @@ export class TelegramCodexBridge {
 
   private async dispatchPromptToThread(chatId: number, thread: ThreadInfo, prompt: string, imagePaths: string[]): Promise<void> {
     if (this.activeCliRunsByChatId.has(chatId)) {
-      await this.bot.sendMessage(chatId, "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Задача CLI ещё выполняется. Дождись её завершения или нажми «Прервать».", "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt."));
       return;
     }
 
     const state = await this.store.getChatState(chatId);
     const cwd = thread.cwd || state.selectedProjectPath;
-    if (!cwd) {
-      await this.bot.sendMessage(chatId, "The selected chat has no working directory, so it cannot be started from Telegram.");
+    if (!cwd || !isSameOrParentPath(this.config.projectsRoot, cwd)) {
+      await this.bot.sendMessage(chatId, t(state.language, "card.choose"));
       return;
     }
 
-    if (thread.transportKind === "ipc" && imagePaths.length > 0) {
-      await this.bot.sendMessage(
-        chatId,
-        "Images are forwarded through the local Codex CLI so Codex receives the actual image, not just a file path."
-      );
-      await this.startCliResume(chatId, thread, prompt, imagePaths);
-      return;
+    const running = this.interactive.get(chatId);
+    if (running?.activeThread === thread.id) return running.steer({ prompt, images: imagePaths });
+    if (state.execution === "cli") return this.startCliResume(chatId, thread, prompt, imagePaths);
+    if (state.execution === "interactive" || thread.transportKind !== "ipc" || imagePaths.length) {
+      return this.startInteractive(chatId, { prompt, images: imagePaths });
     }
 
-    if (thread.transportKind === "ipc") {
-      const response = await this.ipcClient.sendUserMessage(thread.id, cwd, prompt);
-      if (response.resultType === "success") {
-        await this.bot.sendMessage(chatId, `Sent to Codex Desktop: ${thread.title}`);
-        return;
-      }
-
-      if (response.error?.includes("no-client-found")) {
-        await this.bot.sendMessage(
-          chatId,
-          "This desktop chat is not currently owned by an open Codex window. I will continue it through the local Codex CLI instead."
-        );
-        await this.startCliResume(chatId, thread, prompt, imagePaths);
-        return;
-      }
-
-      await this.bot.sendMessage(chatId, `Codex IPC error: ${response.error ?? "unknown error"}`);
-      return;
+    const ready = await this.ipcClient.connect().then(() => true, () => false);
+    if (!ready) return this.startInteractive(chatId, { prompt, images: imagePaths });
+    const response = await this.ipcClient.sendUserMessage(thread.id, cwd, prompt);
+    if (response.resultType === "success") {
+      await this.bot.sendMessage(chatId, (state.language === "ru" ? "Передано в Desktop · " : "Sent to Desktop · ") + thread.title);
+    } else if (response.error?.includes("no-client-found")) {
+      await this.startInteractive(chatId, { prompt, images: imagePaths });
+    } else {
+      await this.bot.sendMessage(chatId, "Codex IPC · " + (response.error || "unknown error"));
     }
-
-    await this.startCliResume(chatId, thread, prompt, imagePaths);
   }
 
   private async performSearch(chatId: number, query: string): Promise<void> {
@@ -571,45 +708,19 @@ export class TelegramCodexBridge {
     ]);
 
     const matchedProjects = projects
-      .filter((project) => project.name.toLowerCase().includes(normalizedQuery) || project.path.toLowerCase().includes(normalizedQuery))
-      .slice(0, 6);
+      .filter((project) => project.name.toLowerCase().includes(normalizedQuery) || project.path.toLowerCase().includes(normalizedQuery));
 
     const matchedThreads = threads
+      .filter(thread => thread.cwd && isSameOrParentPath(this.config.projectsRoot, thread.cwd))
       .filter((thread) =>
         [thread.title, thread.cwd || "", thread.firstUserMessage || "", thread.lastUserMessage || ""]
           .join("\n")
           .toLowerCase()
           .includes(normalizedQuery)
-      )
-      .slice(0, 8);
-
-    const rows: InlineKeyboardButton[][] = [];
-
-    for (const thread of matchedThreads) {
-      rows.push([{ callback_data: `thread:${thread.id}`, text: `[chat] ${truncateLabel(thread.title, 40)}` }]);
-    }
-
-    for (const project of matchedProjects) {
-      rows.push([
-        {
-          callback_data: `project:${this.getProjectKey(project.path)}`,
-          text: `[project] ${truncateLabel(project.name, 38)}`
-        }
-      ]);
-    }
-
-    if (rows.length === 0) {
-      await this.bot.sendMessage(chatId, t(lang, "search.empty", { query }));
-      return;
-    }
-
-    rows.push([{ callback_data: "menu", text: t(lang, "back") }]);
-
-    await this.bot.sendMessage(chatId, t(lang, "search.results", { query }), {
-      reply_markup: {
-        inline_keyboard: rows
-      }
-    });
+      );
+    const display = truncateLabel(query, 90);
+    const title = t(lang, matchedProjects.length || matchedThreads.length ? "search.results" : "search.empty", { query: display });
+    await this.showLibrary(chatId, title, matchedThreads, matchedProjects.map(p => p.path));
   }
 
   private async refreshState(chatId: number): Promise<void> {
@@ -632,148 +743,64 @@ export class TelegramCodexBridge {
     await this.startTailer(chatId, thread);
   }
 
-  private async renderFavorites(chatId: number, messageId?: number): Promise<void> {
+  private async renderLibrary(chatId: number, favorites: boolean, messageId?: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
-    const lang = state.language;
-    const favoriteThreads = (await Promise.all(state.favoriteThreadIds.map((threadId) => this.sessions.getThread(threadId)))).filter(
-      (thread): thread is ThreadInfo => Boolean(thread)
-    );
-    const rows: InlineKeyboardButton[][] = [];
+    const ids = favorites ? state.favoriteThreadIds : state.recentThreadIds;
+    const threads = new Map((await this.sessions.listThreads()).map(thread => [thread.id, thread]));
+    await this.showLibrary(chatId, t(state.language, favorites ? "favorites" : "recents.title"),
+      ids.flatMap(id => threads.get(id) ?? []), favorites ? state.pinnedProjectPaths : state.recentProjectPaths, messageId);
+  }
 
-    for (const thread of favoriteThreads) {
-      rows.push([{ callback_data: `thread:${thread.id}`, text: `[chat] ${truncateLabel(thread.title, 40)}` }]);
-    }
-
-    for (const projectPath of state.pinnedProjectPaths) {
-      rows.push([
-        {
-          callback_data: `project:${this.getProjectKey(projectPath)}`,
-          text: `[project] ${truncateLabel(path.basename(projectPath), 38)}`
-        }
-      ]);
-    }
-
-    if (rows.length === 0) {
-      rows.push([{ callback_data: "menu", text: t(lang, "back") }]);
-      await this.sendOrEditMessage(chatId, t(lang, "favorites.empty"), {
-        messageId,
-        reply_markup: {
-          inline_keyboard: rows
-        }
-      });
-      return;
-    }
-
-    rows.push([{ callback_data: "menu", text: t(lang, "back") }]);
-    await this.sendOrEditMessage(chatId, t(lang, "favorites"), {
-      messageId,
-      reply_markup: {
-        inline_keyboard: rows
-      }
-    });
+  private async showLibrary(chatId: number, title: string, threads: ThreadInfo[], paths: string[], messageId?: number): Promise<void> {
+    const state = await this.store.getChatState(chatId);
+    const inRoot = (p: string) => isSameOrParentPath(this.config.projectsRoot, p);
+    await this.panel.chooser(chatId, state, messageId, title, "ui:library", [
+      ...threads.filter(thread => thread.cwd && inRoot(thread.cwd)).map(thread => ({
+        name: "💬 " + thread.title, select: () => this.selectThread(chatId, thread.id)
+      })),
+      ...paths.filter(inRoot).map(project => ({
+        name: "📁 " + (path.basename(project) || project),
+        select: (mid?: number) => this.selectProject(chatId, this.getProjectKey(project), mid)
+      }))
+    ]);
   }
 
   private async renderMainMenu(chatId: number, messageId?: number, notice?: string): Promise<void> {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     const selectedThread = state.selectedThreadId ? await this.sessions.getThread(state.selectedThreadId) : null;
-    const selectedProject = selectedThread?.cwd || state.selectedProjectPath || t(lang, "project.none");
-    const selectedThreadText = selectedThread?.title || state.selectedThreadId || t(lang, "chat.none");
-    const transportText = selectedThread ? describeTransport(selectedThread, lang) : t(lang, "chat.none");
-    const activeCliRun = this.activeCliRunsByChatId.has(chatId) ? "running" : "idle";
+    const projectPath = selectedThread?.cwd || state.selectedProjectPath;
+    const selectedProject = projectPath ? path.basename(projectPath) || projectPath : t(lang, "project.none");
+    const selectedThreadText = selectedThread?.title || t(lang, "chat.none");
+    const prompts = {
+      search: t(lang, "search"), "new-chat": t(lang, "new.chat"), rename: "Название", goal: "Цель",
+      section: "Раздел", plan: "План", skill: "Навык", review: "Ревью", "find-message": "Поиск в чате",
+      "find-action": "Поиск функции", budget: "Бюджет токенов"
+    };
 
     const lines = [
-      notice ?? t(lang, "app.ready"),
+      `<b>${escapeHtml(notice ?? t(lang, this.isBusy(chatId) ? "card.busy" : "card.ready"))}</b>`,
       "",
-      `${t(lang, "project")}: ${selectedProject}`,
-      `${t(lang, "chat")}: ${selectedThreadText}`,
-      `${t(lang, "transport")}: ${transportText}`,
-      `${t(lang, "notify")}: ${notificationModeLabel(lang, state.notificationMode)}`,
-      `${t(lang, "profile")}: ${profileLabel(lang, state.profileId)}`,
-      `${t(lang, "cli.run")}: ${activeCliRun}`,
-      state.pendingAction ? `Awaiting: ${state.pendingAction.type}` : null,
+      `📁 <b>${escapeHtml(selectedProject)}</b>`,
+      `💬 ${escapeHtml(selectedThreadText)}`,
       "",
-      "Send plain text after selecting a chat.",
-      "If only a project is selected, the next plain text message will create a new chat there.",
-      "Photos, files, and voice messages are saved into the selected project and then forwarded to Codex.",
-      "When Codex replies with a local file path or markdown file link inside the selected project, I upload it back to Telegram."
+      state.pendingAction ? escapeHtml(t(lang, "card.pending", {
+        action: lang === "ru" ? prompts[state.pendingAction.type] : state.pendingAction.type
+      })) : escapeHtml(t(lang, selectedThread ? "card.hint" : projectPath ? "card.new" : "card.choose"))
     ]
-      .filter(Boolean)
       .join("\n");
 
     const keyboard: InlineKeyboardButton[][] = [
-      [
-        { callback_data: "projects:0", text: t(lang, "projects") },
-        { callback_data: state.selectedProjectPath ? `threads:${this.getProjectKey(state.selectedProjectPath)}:0` : "projects:0", text: t(lang, "chats") },
-        { callback_data: "newchat", text: t(lang, "new.chat") }
-      ],
-      [
-        { callback_data: "recents", text: t(lang, "recents") },
-        { callback_data: "favorites", text: t(lang, "favorites") },
-        { callback_data: "search", text: t(lang, "search") }
-      ],
-      [
-        { callback_data: "last", text: t(lang, "last.reply") },
-        { callback_data: "where", text: t(lang, "where") },
-        { callback_data: "refresh", text: t(lang, "refresh") }
-      ],
-      [
-        { callback_data: "settings", text: t(lang, "settings") },
-        { callback_data: "usage", text: t(lang, "balance") },
-        { callback_data: "status", text: t(lang, "status") }
-      ]
+      [button("projects:0", "📁 " + t(lang, "projects")), button("chats", "💬 " + t(lang, "chats"))],
+      [button("newchat", "＋ " + t(lang, "new.chat")), button("ui:more", lang === "ru" ? "••• Ещё" : "••• More")]
     ];
-
-    if (state.selectedProjectPath || state.selectedThreadId) {
-      keyboard.push([
-        {
-          callback_data: "pinproj",
-          text: state.selectedProjectPath && state.pinnedProjectPaths.includes(state.selectedProjectPath) ? t(lang, "unpin.project") : t(lang, "pin.project")
-        },
-        {
-          callback_data: "favthread",
-          text: state.selectedThreadId && state.favoriteThreadIds.includes(state.selectedThreadId) ? t(lang, "unstar.chat") : t(lang, "star.chat")
-        }
-      ]);
-    }
-
-    if (state.selectedThreadId || this.activeCliRunsByChatId.has(chatId)) {
-      keyboard.push([
-        { callback_data: "interrupt", text: t(lang, "interrupt") },
-        { callback_data: "panic", text: t(lang, "panic") }
-      ]);
-    } else {
-      keyboard.push([{ callback_data: "panic", text: t(lang, "panic") }]);
-    }
+    if (this.isBusy(chatId)) keyboard.push([button("ui:task", lang === "ru" ? "Ход работы" : "Progress"), button(this.stopAction(chatId, state.selectedThreadId), t(lang, "interrupt"))]);
 
     await this.sendOrEditMessage(chatId, lines, {
       messageId,
+      parse_mode: "HTML",
       reply_markup: {
         inline_keyboard: keyboard
-      }
-    });
-  }
-
-  private async renderSettingsMenu(chatId: number, messageId?: number, notice?: string): Promise<void> {
-    const state = await this.store.getChatState(chatId);
-    const lang = state.language;
-    const lines = [
-      notice ?? t(lang, "settings.title"),
-      "",
-      `${t(lang, "language")}: ${lang.toUpperCase()}`,
-      `${t(lang, "notify")}: ${notificationModeLabel(lang, state.notificationMode)}`,
-      `${t(lang, "profile")}: ${profileLabel(lang, state.profileId)}`
-    ].join("\n");
-
-    await this.sendOrEditMessage(chatId, lines, {
-      messageId,
-      reply_markup: {
-        inline_keyboard: [
-          [{ callback_data: "language", text: t(lang, "language") }],
-          [{ callback_data: "notify", text: t(lang, "notify") }],
-          [{ callback_data: "profile", text: t(lang, "profile") }],
-          [{ callback_data: "menu", text: t(lang, "back") }]
-        ]
       }
     });
   }
@@ -786,9 +813,9 @@ export class TelegramCodexBridge {
       messageId,
       reply_markup: {
         inline_keyboard: [
-          [{ callback_data: "language:set:ru", text: `${lang === "ru" ? "[x]" : "[ ]"} ${t(lang, "language.ru")}` }],
-          [{ callback_data: "language:set:en", text: `${lang === "en" ? "[x]" : "[ ]"} ${t(lang, "language.en")}` }],
-          [{ callback_data: "settings", text: t(lang, "back") }]
+          [{ callback_data: "language:set:ru", text: `${lang === "ru" ? "✓" : ""} ${t(lang, "language.ru")}` }],
+          [{ callback_data: "language:set:en", text: `${lang === "en" ? "✓" : ""} ${t(lang, "language.en")}` }],
+          [{ callback_data: "ui:display", text: t(lang, "back") }]
         ]
       }
     });
@@ -798,10 +825,10 @@ export class TelegramCodexBridge {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     const rows: InlineKeyboardButton[][] = [
-      [{ callback_data: "notify:set:all", text: `${state.notificationMode === "all" ? "[x]" : "[ ]"} ${t(lang, "notify.all")}` }],
-      [{ callback_data: "notify:set:final", text: `${state.notificationMode === "final" ? "[x]" : "[ ]"} ${t(lang, "notify.final")}` }],
-      [{ callback_data: "notify:set:mute", text: `${state.notificationMode === "mute" ? "[x]" : "[ ]"} ${t(lang, "notify.mute")}` }],
-      [{ callback_data: "settings", text: t(lang, "back") }]
+      [{ callback_data: "notify:set:all", text: `${state.notificationMode === "all" ? "✓" : ""} ${t(lang, "notify.all")}` }],
+      [{ callback_data: "notify:set:final", text: `${state.notificationMode === "final" ? "✓" : ""} ${t(lang, "notify.final")}` }],
+      [{ callback_data: "notify:set:mute", text: `${state.notificationMode === "mute" ? "✓" : ""} ${t(lang, "notify.mute")}` }],
+      [{ callback_data: "ui:display", text: t(lang, "back") }]
     ];
 
     await this.sendOrEditMessage(chatId, t(lang, "notify.choose"), {
@@ -816,10 +843,10 @@ export class TelegramCodexBridge {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     const rows: InlineKeyboardButton[][] = [
-      [{ callback_data: "profile:set:default", text: `${state.profileId === "default" ? "[x]" : "[ ]"} ${t(lang, "profile.default")}` }],
-      [{ callback_data: "profile:set:fast", text: `${state.profileId === "fast" ? "[x]" : "[ ]"} ${t(lang, "profile.fast")}` }],
-      [{ callback_data: "profile:set:deep", text: `${state.profileId === "deep" ? "[x]" : "[ ]"} ${t(lang, "profile.deep")}` }],
-      [{ callback_data: "settings", text: t(lang, "back") }]
+      [{ callback_data: "profile:set:default", text: `${state.profileId === "default" ? "✓" : ""} ${t(lang, "profile.default")}` }],
+      [{ callback_data: "profile:set:fast", text: `${state.profileId === "fast" ? "✓" : ""} ${t(lang, "profile.fast")}` }],
+      [{ callback_data: "profile:set:deep", text: `${state.profileId === "deep" ? "✓" : ""} ${t(lang, "profile.deep")}` }],
+      [{ callback_data: "ui:engine", text: t(lang, "back") }]
     ];
 
     await this.sendOrEditMessage(chatId, t(lang, "profile.choose"), {
@@ -835,7 +862,7 @@ export class TelegramCodexBridge {
     const lang = state.language;
     const pinned = new Set(state.pinnedProjectPaths.map((value) => value.toLowerCase()));
     const projects = prioritizeProjects(await this.sessions.listProjects(this.config.projectsRoot), pinned);
-    const pageSize = this.config.projectsPageSize;
+    const pageSize = Math.min(5, this.config.projectsPageSize);
     const totalPages = Math.max(1, Math.ceil(Math.max(projects.length, 1) / pageSize));
     const currentPage = clampPage(page, totalPages);
     const visibleProjects = paginate(projects, currentPage, pageSize);
@@ -848,19 +875,19 @@ export class TelegramCodexBridge {
       return [
         {
           callback_data: `project:${key}`,
-          text: `${isSelected ? "[x]" : "[ ]"}${isPinned ? "[P]" : ""} ${truncateLabel(project.name, 28)}${suffix}`
+          text: `${isSelected ? "✓" : ""}${isPinned ? "📌" : ""} ${truncateLabel(project.name, 28)}${suffix}`
         }
       ];
     });
 
-    rows.push(buildProjectsPagerRow(currentPage, totalPages, lang));
+    if (totalPages > 1) rows.push(buildProjectsPagerRow(currentPage, totalPages, lang));
     rows.push([
       { callback_data: "search", text: t(lang, "search") },
       { callback_data: "menu", text: t(lang, "back") }
     ]);
 
     const text = [
-      t(lang, "projects.on", { root: this.config.projectsRoot }),
+      "📁 " + t(lang, "projects"),
       "",
       t(lang, "page", { current: currentPage + 1, total: totalPages }),
       t(lang, "projects.hint")
@@ -874,51 +901,18 @@ export class TelegramCodexBridge {
     });
   }
 
-  private async renderRecents(chatId: number, messageId?: number): Promise<void> {
-    const state = await this.store.getChatState(chatId);
-    const lang = state.language;
-    const recentThreads = (await Promise.all(state.recentThreadIds.map((threadId) => this.sessions.getThread(threadId)))).filter(
-      (thread): thread is ThreadInfo => Boolean(thread)
-    );
-    const rows: InlineKeyboardButton[][] = [];
-
-    for (const thread of recentThreads) {
-      rows.push([{ callback_data: `thread:${thread.id}`, text: `[chat] ${truncateLabel(thread.title, 40)}` }]);
+  private async resolveProject(key: string): Promise<string | null> {
+    if (!this.pathByProjectKey.has(key)) {
+      for (const project of await this.sessions.listProjects(this.config.projectsRoot)) this.getProjectKey(project.path);
     }
-
-    for (const projectPath of state.recentProjectPaths) {
-      rows.push([
-        {
-          callback_data: `project:${this.getProjectKey(projectPath)}`,
-          text: `[project] ${truncateLabel(path.basename(projectPath), 38)}`
-        }
-      ]);
-    }
-
-    if (rows.length === 0) {
-      rows.push([{ callback_data: "menu", text: t(lang, "back") }]);
-      await this.sendOrEditMessage(chatId, t(lang, "recents.empty"), {
-        messageId,
-        reply_markup: {
-          inline_keyboard: rows
-        }
-      });
-      return;
-    }
-
-    rows.push([{ callback_data: "menu", text: t(lang, "back") }]);
-    await this.sendOrEditMessage(chatId, t(lang, "recents.title"), {
-      messageId,
-      reply_markup: {
-        inline_keyboard: rows
-      }
-    });
+    const candidate = this.pathByProjectKey.get(key);
+    return candidate && isSameOrParentPath(this.config.projectsRoot, candidate) ? candidate : null;
   }
 
   private async renderThreads(chatId: number, projectKey: string, page: number, messageId?: number): Promise<void> {
-    const projectPath = this.pathByProjectKey.get(projectKey) ?? null;
+    const projectPath = await this.resolveProject(projectKey);
     if (!projectPath) {
-      await this.bot.sendMessage(chatId, "Project was not found. Refresh the list and try again.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Проект не найден. Обнови список проектов.", "Project was not found. Refresh the list and try again."));
       return;
     }
 
@@ -926,7 +920,7 @@ export class TelegramCodexBridge {
     const lang = state.language;
     const favoriteThreadIds = new Set(state.favoriteThreadIds);
     const threads = await this.sessions.getThreadsForProject(projectPath);
-    const pageSize = this.config.threadsPageSize;
+    const pageSize = Math.min(5, this.config.threadsPageSize);
     const totalPages = Math.max(1, Math.ceil(Math.max(threads.length, 1) / pageSize));
     const currentPage = clampPage(page, totalPages);
     const visibleThreads = paginate(threads, currentPage, pageSize);
@@ -934,7 +928,7 @@ export class TelegramCodexBridge {
     const rows: InlineKeyboardButton[][] = visibleThreads.map((thread) => [
       {
         callback_data: `thread:${thread.id}`,
-        text: `${state.selectedThreadId === thread.id ? "[x]" : "[ ]"}${favoriteThreadIds.has(thread.id) ? "[F]" : ""}${thread.transportKind === "cli" ? "[C]" : ""} ${truncateLabel(thread.title, 28)}`
+        text: `${state.selectedThreadId === thread.id ? "✓" : ""}${favoriteThreadIds.has(thread.id) ? "★" : ""} ${truncateLabel(thread.title, 43)}`
       }
     ]);
 
@@ -946,7 +940,7 @@ export class TelegramCodexBridge {
       ]);
       await this.sendOrEditMessage(
         chatId,
-        t(lang, "projects.empty", { path: projectPath }),
+        t(lang, "projects.empty", { path: path.basename(projectPath) || projectPath }),
         {
           messageId,
           reply_markup: {
@@ -957,7 +951,7 @@ export class TelegramCodexBridge {
       return;
     }
 
-    rows.push(buildThreadsPagerRow(projectKey, currentPage, totalPages, lang));
+    if (totalPages > 1) rows.push(buildThreadsPagerRow(projectKey, currentPage, totalPages, lang));
     rows.push([
       { callback_data: "newchat", text: t(lang, "new.chat") },
       { callback_data: "menu", text: t(lang, "back") }
@@ -965,7 +959,7 @@ export class TelegramCodexBridge {
 
     await this.sendOrEditMessage(
       chatId,
-      `${t(lang, "chats")}:\n${projectPath}\n\n${t(lang, "page", { current: currentPage + 1, total: totalPages })}\n[C] means CLI-capable session.`,
+      `💬 ${t(lang, "chats")} · ${path.basename(projectPath) || projectPath}\n${t(lang, "page", { current: currentPage + 1, total: totalPages })}`,
       {
         messageId,
         reply_markup: {
@@ -976,6 +970,7 @@ export class TelegramCodexBridge {
   }
 
   private async resetChatState(chatId: number, notice: string): Promise<void> {
+    await this.interactive.get(chatId)?.stop();
     const activeCliRun = this.activeCliRunsByChatId.get(chatId);
     if (activeCliRun) {
       activeCliRun.run.interrupt();
@@ -990,13 +985,23 @@ export class TelegramCodexBridge {
   private async restoreTailers(): Promise<void> {
     const chatIds = await this.store.listChatIds();
     for (const chatId of chatIds) {
+      if (chatId <= 0 || (this.config.allowedTelegramUserId !== null && chatId !== this.config.allowedTelegramUserId)) continue;
+      if (this.config.allowedTelegramUserId === null) {
+        const username = await this.bot.privateUsername(chatId).catch(() => null);
+        if (!username || !this.isAuthorized({ id: chatId, username })) continue;
+      }
       const state = await this.store.getChatState(chatId);
+      if (state.selectedProjectPath && !isSameOrParentPath(this.config.projectsRoot, state.selectedProjectPath)) {
+        await this.store.clearSelection(chatId);
+        continue;
+      }
       if (!state.selectedThreadId) {
         continue;
       }
 
       const thread = await this.sessions.getThread(state.selectedThreadId);
-      if (!thread) {
+      if (!thread?.cwd || !isSameOrParentPath(this.config.projectsRoot, thread.cwd)) {
+        await this.store.clearSelection(chatId);
         continue;
       }
 
@@ -1047,12 +1052,13 @@ export class TelegramCodexBridge {
   }
 
   private async selectProject(chatId: number, projectKey: string, messageId?: number): Promise<void> {
-    const projectPath = this.pathByProjectKey.get(projectKey) ?? null;
+    const projectPath = await this.resolveProject(projectKey);
     if (!projectPath) {
-      await this.bot.sendMessage(chatId, "Project was not found. Refresh the list and try again.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Проект не найден. Обнови список проектов.", "Project was not found. Refresh the list and try again."));
       return;
     }
 
+    if (this.isBusy(chatId)) return this.panel.open(chatId, "ui:task", messageId);
     await this.store.setSelectedProject(chatId, projectPath);
     await this.stopTailer(chatId);
     await this.renderThreads(chatId, projectKey, 0, messageId);
@@ -1060,43 +1066,28 @@ export class TelegramCodexBridge {
 
   private async selectThread(chatId: number, threadId: string): Promise<void> {
     const thread = await this.sessions.getThread(threadId);
-    if (!thread) {
-      await this.bot.sendMessage(chatId, "Codex chat not found. Refresh and try again.");
+    if (!thread?.cwd || !isSameOrParentPath(this.config.projectsRoot, thread.cwd)) {
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Чат не найден. Обнови список.", "Codex chat not found. Refresh and try again."));
       return;
     }
 
-    const state = await this.store.setSelectedThread(chatId, thread.id, thread.cwd);
-    const lang = state.language;
+    if (this.isBusy(chatId)) return this.panel.open(chatId, "ui:task");
+    await this.store.setSelectedThread(chatId, thread.id, thread.cwd);
     await this.stopTailer(chatId);
     await this.startTailer(chatId, thread);
-
-    const latestMessage = thread.lastAssistantMessage?.text || "No assistant messages yet in this chat.";
-    const selectionText = [
-      t(lang, "chat.selected", { title: thread.title }),
-      thread.cwd ? `${t(lang, "project")}: ${thread.cwd}` : null,
-      `${t(lang, "transport")}: ${describeTransport(thread, lang)}`,
-      "",
-      t(lang, "chat.latest"),
-      "",
-      latestMessage
-    ]
-      .filter(Boolean)
-      .join("\n");
-
-    await this.sendLongMessage(chatId, selectionText);
     await this.renderMainMenu(chatId);
   }
 
   private async sendLastReply(chatId: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
     if (!state.selectedThreadId) {
-      await this.bot.sendMessage(chatId, "No chat is selected yet.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Сначала выбери чат.", "No chat is selected yet."));
       return;
     }
 
     const thread = await this.sessions.getThread(state.selectedThreadId);
-    if (!thread?.lastAssistantMessage) {
-      await this.bot.sendMessage(chatId, "No assistant reply was found for the selected chat.");
+    if (!thread?.cwd || !isSameOrParentPath(this.config.projectsRoot, thread.cwd) || !thread.lastAssistantMessage) {
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "В выбранном чате пока нет ответа Codex.", "No assistant reply was found for the selected chat."));
       return;
     }
 
@@ -1113,46 +1104,80 @@ export class TelegramCodexBridge {
       .catch(() => false);
 
     const lines = [
-      `Projects root: ${this.config.projectsRoot}`,
-      `Codex home: ${this.config.codexHome}`,
-      `Codex CLI: ${this.config.codexCliPath}`,
-      `IPC pipe: ${this.config.codexIpcPipe}`,
-      `IPC ready: ${ipcReady ? "yes" : "no"}`,
-      `Voice transcription: ${this.config.voiceTranscriptionEnabled ? "enabled" : "disabled"}`,
-      `Voice transcription GPU: ${this.config.voiceTranscriptionUseGpu ? "yes" : "no"}`,
-      `Voice model: ${this.config.voiceTranscriptionModelPath}`,
-      `${t(lang, "project")}: ${state.selectedProjectPath ?? t(lang, "project.none")}`,
-      `${t(lang, "chat")}: ${thread?.title ?? state.selectedThreadId ?? t(lang, "chat.none")}`,
-      `${t(lang, "transport")}: ${thread ? describeTransport(thread, lang) : t(lang, "chat.none")}`,
+      `<b>${escapeHtml(t(lang, "status"))}</b>`,
+      "",
+      `Codex Desktop: ${ipcReady ? "🟢" : "⚪"} ${lang === "ru" ? (ipcReady ? "подключён" : "недоступен") : (ipcReady ? "connected" : "unavailable")}`,
+      escapeHtml(t(lang, this.isBusy(chatId) ? "card.busy" : "card.ready")),
+      "",
+      `💬 ${escapeHtml(thread?.title || t(lang, "chat.none"))}`,
       `${t(lang, "notify")}: ${notificationModeLabel(lang, state.notificationMode)}`,
-      `${t(lang, "profile")}: ${profileLabel(lang, state.profileId)}`,
-      `Session file: ${thread?.sessionFilePath ?? "not found"}`,
-      `Active CLI run: ${this.activeCliRunsByChatId.has(chatId) ? "yes" : "no"}`
+      `${t(lang, "profile")}: ${state.effort ?? profileLabel(lang, state.profileId)}`,
+      `Codex · ${escapeHtml(state.model || "default")} · ${state.execution}`
     ];
-
-    await this.bot.sendMessage(chatId, lines.join("\n"));
+    await this.sendOrEditMessage(chatId, lines.join("\n"), {
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[
+        { callback_data: "details", text: t(lang, "details") },
+        { callback_data: "menu", text: t(lang, "menu") }
+      ]] }
+    });
   }
 
-  private async sendWhere(chatId: number): Promise<void> {
+  private async sendWhere(chatId: number, messageId?: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     const thread = state.selectedThreadId ? await this.sessions.getThread(state.selectedThreadId) : null;
 
-    const lines = [
-      `${t(lang, "project")}: ${state.selectedProjectPath ?? t(lang, "project.none")}`,
-      `${t(lang, "chat")}: ${thread?.title ?? state.selectedThreadId ?? t(lang, "chat.none")}`,
-      `Thread id: ${thread?.id ?? "not selected"}`,
-      `${t(lang, "transport")}: ${thread ? describeTransport(thread, lang) : t(lang, "chat.none")}`,
-      `Session file: ${thread?.sessionFilePath ?? "not found"}`
-    ];
+    const projectPath = thread?.cwd || state.selectedProjectPath;
+    const projectName = projectPath ? path.basename(projectPath) || projectPath : t(lang, "project.none");
+    await this.sendOrEditMessage(chatId, [
+      `<b>${escapeHtml(t(lang, "card.title"))}</b>`, "",
+      `📁 <b>${escapeHtml(projectName)}</b>`,
+      `💬 ${escapeHtml(thread?.title || t(lang, "chat.none"))}`, "",
+      escapeHtml(t(lang, thread ? "card.hint" : projectPath ? "card.new" : "card.choose"))
+    ].join("\n"), {
+      messageId,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[
+        { callback_data: "details", text: t(lang, "details") },
+        { callback_data: "menu", text: t(lang, "menu") }
+      ]] }
+    });
+  }
 
-    await this.bot.sendMessage(chatId, lines.join("\n"));
+  private async sendDetails(chatId: number, messageId?: number): Promise<void> {
+    const state = await this.store.getChatState(chatId);
+    const lang = state.language;
+    const thread = state.selectedThreadId ? await this.sessions.getThread(state.selectedThreadId) : null;
+    const fields = [
+      [t(lang, "project"), thread?.cwd || state.selectedProjectPath || "—"],
+      ["Thread ID", thread?.id || "—"],
+      [t(lang, "transport"), state.execution === "cli" ? "CLI" :
+        state.execution === "auto" && thread?.transportKind === "ipc" ? "Desktop IPC → App Server" : "App Server"],
+      [lang === "ru" ? "Файл сессии" : "Session file", thread?.sessionFilePath || "—"],
+      [lang === "ru" ? "Корень проектов" : "Projects root", this.config.projectsRoot],
+      ["Codex home", this.config.codexHome],
+      ["Codex CLI", this.config.codexCliPath],
+      ["IPC", this.config.codexIpcPipe]
+    ];
+    const body = fields.map(([label, value]) => `<b>${escapeHtml(label)}</b>\n<code>${escapeHtml(value)}</code>`).join("\n\n");
+    await this.sendOrEditMessage(chatId, `<b>${escapeHtml(t(lang, "card.details"))}</b>\n\n${body}`, {
+      messageId,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[
+        { callback_data: "where", text: t(lang, "back") },
+        { callback_data: "menu", text: t(lang, "menu") }
+      ]] }
+    });
   }
 
   private async sendUsage(chatId: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
-    const snapshot = await this.usageReader.getLatestSnapshot();
+    const current = await withServer(this.config.codexCliPath, this.config.projectsRoot, async server =>
+      liveUsage((await server.call("account/rateLimits/read", {}, 8000)).rateLimits)
+    ).catch(() => null);
+    const snapshot = current ?? await this.usageReader.getLatestSnapshot();
 
     if (!snapshot) {
       await this.bot.sendMessage(chatId, t(lang, "balance.none"));
@@ -1184,8 +1209,8 @@ export class TelegramCodexBridge {
     await this.bot.sendMessage(chatId, lines);
   }
 
-  private async sendAssistantMessage(chatId: number, text: string, projectPath: string | null): Promise<void> {
-    await this.sendLongMessage(chatId, text);
+  private async sendAssistantMessage(chatId: number, text: string, projectPath: string | null, title?: string): Promise<void> {
+    await this.sendLongMessage(chatId, text, title);
 
     const attachments = await this.resolveOutgoingAttachments(text, projectPath);
     for (const attachment of attachments) {
@@ -1209,7 +1234,10 @@ export class TelegramCodexBridge {
 
       let stat;
       try {
-        stat = await fs.stat(filePath);
+        const realFile = await fs.realpath(filePath);
+        const root = await fs.realpath(projectPath);
+        if (!isSameOrParentPath(root, realFile) || /^\.env(?:\.|$)/i.test(path.basename(realFile))) continue;
+        stat = await fs.stat(realFile);
       } catch {
         continue;
       }
@@ -1259,10 +1287,51 @@ export class TelegramCodexBridge {
     }
   }
 
-  private async sendLongMessage(chatId: number, text: string): Promise<void> {
-    for (const part of splitText(text)) {
-      await this.bot.sendMessage(chatId, part);
+  private async sendLongMessage(chatId: number, text: string, title?: string, markdown = true): Promise<void> {
+    const state = await this.store.getChatState(chatId);
+    const heading = title || t(state.language, "reply.title");
+    const pages = formatReplyPages(text, state.replySize, markdown);
+    if (pages.length === 1) {
+      await this.bot.sendMessage(chatId, `<b>${escapeHtml(heading)}</b>\n\n${pages[0]}`, {
+        parse_mode: "HTML", link_preview_options: { is_disabled: true }
+      });
+      return;
     }
+    const reply = await this.replyPages.save(chatId, heading, pages);
+    const view = this.replyPageView(reply, 0, state.language);
+    await this.bot.sendMessage(chatId, view.text, view.options);
+  }
+
+  private replyPageView(reply: SavedReplyPages, page: number, language: LanguageCode): { text: string; options: SendMessageOptions } {
+    const navigation: InlineKeyboardButton[] = [];
+    if (page > 0) navigation.push({ callback_data: `reply:${reply.id}:${page - 1}`, text: "←" });
+    navigation.push({ callback_data: "noop", text: `${page + 1} / ${reply.pages.length}` });
+    if (page + 1 < reply.pages.length) navigation.push({ callback_data: `reply:${reply.id}:${page + 1}`, text: "→" });
+    return {
+      text: `<b>${escapeHtml(reply.title)} · ${page + 1}/${reply.pages.length}</b>\n\n${reply.pages[page]}`,
+      options: {
+        parse_mode: "HTML", link_preview_options: { is_disabled: true },
+        reply_markup: { inline_keyboard: [navigation, [{ callback_data: "reply-menu", text: t(language, "menu") }]] }
+      }
+    };
+  }
+
+  private async handleReplyPage(query: CallbackQuery): Promise<void> {
+    if (!query.message) return;
+    const chatId = query.message.chat.id;
+    const state = await this.store.getChatState(chatId);
+    const match = query.data?.match(/^reply:([a-f0-9]{16}):(\d{1,6})$/);
+    const reply = match ? await this.replyPages.get(chatId, match[1]) : null;
+    const page = match ? Number(match[2]) : -1;
+    if (!reply || page < 0 || page >= reply.pages.length) {
+      await this.bot.answerCallbackQuery(query.id, { text: t(state.language, "reply.unavailable") });
+      return;
+    }
+    const view = this.replyPageView(reply, page, state.language);
+    await this.bot.editMessageText(view.text, {
+      ...view.options, chat_id: chatId, message_id: query.message.message_id
+    });
+    await this.bot.answerCallbackQuery(query.id);
   }
 
   private async sendOrEditMessage(
@@ -1278,6 +1347,8 @@ export class TelegramCodexBridge {
         await this.bot.editMessageText(text, {
           chat_id: chatId,
           message_id: options.messageId,
+          parse_mode: options.parse_mode,
+          link_preview_options: options.link_preview_options,
           reply_markup: options.reply_markup
         });
         return;
@@ -1291,14 +1362,14 @@ export class TelegramCodexBridge {
 
   private async startCliResume(chatId: number, thread: ThreadInfo, prompt: string, imagePaths: string[]): Promise<void> {
     if (this.activeCliRunsByChatId.has(chatId)) {
-      await this.bot.sendMessage(chatId, "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Задача CLI ещё выполняется. Дождись её завершения или нажми «Прервать».", "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt."));
       return;
     }
 
     const state = await this.store.getChatState(chatId);
     const cwd = thread.cwd || state.selectedProjectPath;
     if (!cwd) {
-      await this.bot.sendMessage(chatId, "The selected chat has no working directory, so it cannot be resumed.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Не удалось найти папку проекта.", "The selected chat has no working directory, so it cannot be resumed."));
       return;
     }
 
@@ -1306,12 +1377,13 @@ export class TelegramCodexBridge {
       cwd,
       images: imagePaths,
       profileId: state.profileId,
+      settings: state, model: state.model,
       prompt,
       sessionId: thread.id
     });
 
     this.activeCliRunsByChatId.set(chatId, {
-      run,
+      started: Date.now(), run,
       threadId: thread.id
     });
 
@@ -1322,25 +1394,28 @@ export class TelegramCodexBridge {
 
   private async startNewChat(chatId: number, prompt: string, imagePaths: string[]): Promise<void> {
     if (this.activeCliRunsByChatId.has(chatId)) {
-      await this.bot.sendMessage(chatId, "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Задача CLI ещё выполняется. Дождись её завершения или нажми «Прервать».", "A local Codex CLI run is still active for this Telegram chat. Wait for it or press Interrupt."));
       return;
     }
 
     const state = await this.store.getChatState(chatId);
-    if (!state.selectedProjectPath) {
-      await this.bot.sendMessage(chatId, "Choose a project first. Then I can create a new chat there.");
+    if (!state.selectedProjectPath || !isSameOrParentPath(this.config.projectsRoot, state.selectedProjectPath)) {
+      await this.bot.sendMessage(chatId, t(state.language, "card.choose"));
       return;
     }
 
+    if (this.interactive.has(chatId)) throw new Error(t(state.language, "card.busy"));
+    if (state.execution !== "cli") return this.startInteractive(chatId, { prompt, images: imagePaths }, true);
     const run = this.cliBridge.createSession({
       cwd: state.selectedProjectPath,
       images: imagePaths,
       profileId: state.profileId,
+      settings: state, model: state.model,
       prompt
     });
 
     this.activeCliRunsByChatId.set(chatId, {
-      run,
+      started: Date.now(), run,
       threadId: null
     });
 
@@ -1372,7 +1447,7 @@ export class TelegramCodexBridge {
   }
 
   private async startTailer(chatId: number, thread: ThreadInfo): Promise<void> {
-    if (!thread.sessionFilePath) {
+    if (!thread.sessionFilePath || !thread.cwd || !isSameOrParentPath(this.config.projectsRoot, thread.cwd) || this.interactive.has(chatId)) {
       return;
     }
 
@@ -1404,8 +1479,8 @@ export class TelegramCodexBridge {
           return;
         }
 
-        const prefix = message.phase === "commentary" ? "[Codex commentary]\n\n" : "";
-        await this.sendAssistantMessage(chatId, `${prefix}${message.text}`, thread.cwd || activeState.selectedProjectPath);
+        const title = t(activeState.language, message.phase === "commentary" ? "reply.commentary" : "reply.title");
+        await this.sendAssistantMessage(chatId, message.text, thread.cwd || activeState.selectedProjectPath, title);
       },
       pollIntervalMs: this.config.pollIntervalMs
     });
@@ -1427,7 +1502,7 @@ export class TelegramCodexBridge {
   private async toggleFavoriteThread(chatId: number, messageId?: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
     if (!state.selectedThreadId) {
-      await this.bot.sendMessage(chatId, "Select a chat first.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Сначала выбери чат.", "Select a chat first."));
       return;
     }
 
@@ -1438,7 +1513,7 @@ export class TelegramCodexBridge {
   private async togglePinnedProject(chatId: number, messageId?: number): Promise<void> {
     const state = await this.store.getChatState(chatId);
     if (!state.selectedProjectPath) {
-      await this.bot.sendMessage(chatId, "Select a project first.");
+      await this.bot.sendMessage(chatId, await this.localized(chatId, "Сначала выбери проект.", "Select a project first."));
       return;
     }
 
@@ -1451,7 +1526,7 @@ export class TelegramCodexBridge {
 
     while (Date.now() - startedAt < timeoutMs) {
       const thread = await this.sessions.getThread(threadId);
-      if (thread) {
+      if (thread?.cwd && thread.sessionFilePath) {
         return thread;
       }
 
@@ -1503,8 +1578,8 @@ export class TelegramCodexBridge {
       return false;
     }
 
-    if (this.config.allowedTelegramUserId !== null && from.id === this.config.allowedTelegramUserId) {
-      return true;
+    if (this.config.allowedTelegramUserId !== null) {
+      return from.id === this.config.allowedTelegramUserId;
     }
 
     if (!from.username) {
@@ -1536,7 +1611,7 @@ export class TelegramCodexBridge {
     }
 
     try {
-      await this.bot.sendMessage(chatId, `Bot error: ${error instanceof Error ? error.message : String(error)}`);
+      await this.bot.sendMessage(chatId, ("Codex · " + (error instanceof Error ? error.message : String(error))).slice(0, 3900));
     } catch {
       // Ignore secondary Telegram send failures.
     }
@@ -1816,15 +1891,7 @@ function truncateCaption(value: string, maxLength = 1024): string {
     return value;
   }
 
-  return `${value.slice(0, maxLength - 3).trim()}...`;
-}
-
-function describeTransport(thread: ThreadInfo, language: LanguageCode): string {
-  if (thread.transportKind === "ipc") {
-    return language === "ru" ? "Desktop IPC (CLI fallback доступен)" : "Desktop IPC (CLI fallback available)";
-  }
-
-  return language === "ru" ? "Локальная CLI-сессия Codex" : "Local Codex CLI session";
+  return Array.from(value).slice(0, maxLength - 1).join("").trim() + "…";
 }
 
 function normalizeForCompare(value: string | null | undefined): string {
@@ -1918,31 +1985,6 @@ function shouldMirrorMessage(mode: NotificationMode, message: AssistantMessage):
   }
 
   return true;
-}
-
-function splitText(text: string, maxLength = 3500): string[] {
-  if (text.length <= maxLength) {
-    return [text];
-  }
-
-  const result: string[] = [];
-  let remaining = text;
-
-  while (remaining.length > maxLength) {
-    let splitIndex = remaining.lastIndexOf("\n", maxLength);
-    if (splitIndex < maxLength / 2) {
-      splitIndex = maxLength;
-    }
-
-    result.push(remaining.slice(0, splitIndex).trim());
-    remaining = remaining.slice(splitIndex).trim();
-  }
-
-  if (remaining.length > 0) {
-    result.push(remaining);
-  }
-
-  return result;
 }
 
 function timestampForFileName(): string {

@@ -1,8 +1,11 @@
 import { spawn } from "node:child_process";
+import { childEnvironment } from "./app-server";
+import { PersistedChatState } from "./types";
 
 export interface CodexCliPromptOptions {
   cwd: string;
   images?: string[];
+  settings?: PersistedChatState;
   model?: string | null;
   profileId?: "default" | "fast" | "deep";
   prompt: string;
@@ -38,7 +41,7 @@ export class CodexCliBridge {
   constructor(private readonly codexCliPath: string) {}
 
   createSession(options: CodexCliPromptOptions): CodexCliRun {
-    const args = ["exec", ...this.buildArgs(options, true), options.prompt];
+    const args = ["exec", "--sandbox", options.settings?.access ?? "read-only", ...this.buildArgs(options, true), "--", options.prompt];
     return this.spawnRun(args, null, options.cwd);
   }
 
@@ -47,7 +50,7 @@ export class CodexCliBridge {
       throw new Error("sessionId is required to resume a Codex session.");
     }
 
-    const args = ["exec", "resume", ...this.buildArgs(options, false), options.sessionId, options.prompt];
+    const args = ["exec", "--sandbox", options.settings?.access ?? "read-only", "resume", ...this.buildArgs(options, false), "--", options.sessionId, options.prompt];
     return this.spawnRun(args, options.sessionId, options.cwd);
   }
 
@@ -62,7 +65,11 @@ export class CodexCliBridge {
       args.push("-m", options.model);
     }
 
-    const reasoningEffort = profileToReasoning(options.profileId);
+    if (options.settings?.tier) args.push("-c", "service_tier=" + JSON.stringify(options.settings.tier));
+    if (options.settings && options.settings.webSearch !== "default") {
+      args.push("-c", "web_search=" + JSON.stringify(options.settings.webSearch));
+    }
+    const reasoningEffort = options.settings?.effort || profileToReasoning(options.profileId);
     if (reasoningEffort) {
       args.push("-c", `model_reasoning_effort="${reasoningEffort}"`);
     }
@@ -110,7 +117,8 @@ export class CodexCliBridge {
         const child = spawn(this.codexCliPath, args, {
           cwd,
           stdio: ["ignore", "pipe", "pipe"],
-          windowsHide: false
+          windowsHide: true,
+          env: childEnvironment()
         });
         processHandle = child;
 
