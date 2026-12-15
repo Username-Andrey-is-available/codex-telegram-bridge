@@ -70,7 +70,7 @@ export class ControlPanel {
   constructor(private ui: Controls) {}
 
   private connect<T>(state: State, run: (server: AppServer) => Promise<T>): Promise<T> {
-    return withServer(this.ui.config.codexCliPath, state.selectedProjectPath || this.ui.config.projectsRoot, run);
+    return withServer(this.ui.config.codexCliPath, state.selectedProjectPath || this.ui.config.projectsRoot, run, this.ui.config.codexWindowsSandbox);
   }
 
   async chooser(chat: number, state: State, messageId: number | undefined, title: string, back: string, entries: Option[], pending?: PendingActionState) {

@@ -4,11 +4,14 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
+export type WindowsSandbox = "mxc" | "elevated" | "unelevated";
+
 export interface AppConfig {
   allowedTelegramUserId: number | null;
   allowedTelegramUsername: string | null;
   botToken: string;
   codexCliPath: string;
+  codexWindowsSandbox?: WindowsSandbox;
   codexHome: string;
   codexIpcPipe: string;
   dataDir: string;
@@ -113,8 +116,14 @@ export function loadConfig(): AppConfig {
     throw new Error("Set ALLOWED_TELEGRAM_USERNAME or ALLOWED_TELEGRAM_USER_ID in .env.");
   }
 
+  const sandbox = process.env.CODEX_WINDOWS_SANDBOX?.trim() || undefined;
+  if (sandbox !== undefined && sandbox !== "mxc" && sandbox !== "elevated" && sandbox !== "unelevated") {
+    throw new Error("CODEX_WINDOWS_SANDBOX must be mxc, elevated, or unelevated.");
+  }
+
   return {
     allowedTelegramUserId,
+    codexWindowsSandbox: sandbox,
     allowedTelegramUsername,
     botToken: requireNonEmpty("BOT_TOKEN", process.env.BOT_TOKEN),
     codexCliPath: process.env.CODEX_CLI_PATH?.trim() || path.join(codexHome, ".sandbox-bin", "codex.exe"),

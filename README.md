@@ -221,7 +221,10 @@ Choosing another project or chat is blocked while a managed local task is runnin
   Optional override for the local Codex home directory
 
 - `CODEX_CLI_PATH`
-  Optional override for the local Codex CLI executable
+  Optional path to a complete Codex CLI installation with its helper executables
+
+- `CODEX_WINDOWS_SANDBOX`
+  Optional Windows sandbox backend for bot-run App Server and CLI tasks. Use `mxc` on compatible Windows systems or choose `elevated` or `unelevated` as documented in the [Codex Windows sandbox guide](https://learn.chatgpt.com/docs/windows/windows-sandbox). If unset, Codex chooses the backend.
 
 - `DATA_DIR`
   Directory for bot-side persistent state

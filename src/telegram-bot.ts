@@ -78,7 +78,7 @@ export class TelegramCodexBridge {
       projectCreated: (chat, directory, mid) => this.activateCreatedProject(chat, directory, mid)
     });
     this.bot = new TelegramBot(config.botToken, { polling: false });
-    this.cliBridge = new CodexCliBridge(config.codexCliPath);
+    this.cliBridge = new CodexCliBridge(config.codexCliPath, config.codexWindowsSandbox);
     this.ipcClient = new CodexIpcClient(config.codexIpcPipe);
     this.sessions = new CodexSessionStore(config.codexHome);
     this.replyPages = new ReplyPageStore(config.dataDir);
@@ -129,7 +129,7 @@ export class TelegramCodexBridge {
     const ru = state.language === "ru";
     if (!cwd || !isSameOrParentPath(this.config.projectsRoot, cwd)) throw new Error(t(state.language, "card.choose"));
     if (this.isBusy(chat)) throw new Error(t(state.language, "card.busy"));
-    const server = new AppServer(this.config.codexCliPath, cwd);
+    const server = new AppServer(this.config.codexCliPath, cwd, this.config.codexWindowsSandbox);
     const run = new InteractiveTask(server, state, {
       selected: async id => {
         if (id !== state.selectedThreadId) await this.store.setSelectedThread(chat, id, cwd);
@@ -1193,7 +1193,8 @@ export class TelegramCodexBridge {
     const state = await this.store.getChatState(chatId);
     const lang = state.language;
     const current = await withServer(this.config.codexCliPath, this.config.projectsRoot, async server =>
-      liveUsage((await server.call("account/rateLimits/read", {}, 8000)).rateLimits)
+      liveUsage((await server.call("account/rateLimits/read", {}, 8000)).rateLimits),
+      this.config.codexWindowsSandbox
     ).catch(() => null);
     const snapshot = current ?? await this.usageReader.getLatestSnapshot();
 

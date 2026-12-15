@@ -1,5 +1,6 @@
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
+import type { WindowsSandbox } from "./config";
 
 type Params = Record<string, any>;
 type Frame = { id?: number | string; result?: any; error?: { message: string }; method?: string; params?: Params };
@@ -24,6 +25,10 @@ export function childEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
+export function windowsSandboxArgs(sandbox?: WindowsSandbox): string[] {
+  return sandbox ? ["-c", "windows.sandbox=" + JSON.stringify(sandbox)] : [];
+}
+
 /** One private stdio connection. Never exposes a listening port or an arbitrary RPC endpoint. */
 export class AppServer {
   private child?: ChildProcessWithoutNullStreams;
@@ -34,10 +39,14 @@ export class AppServer {
   onRequest?: (method: string, params: Params) => Promise<unknown>;
   onDisconnect?: (error: Error) => void;
 
-  constructor(private readonly executable: string, private readonly cwd: string) {}
+  constructor(
+    private readonly executable: string,
+    private readonly cwd: string,
+    private readonly windowsSandbox?: WindowsSandbox
+  ) {}
 
   async open(): Promise<void> {
-    const child = spawn(this.executable, ["app-server", "--listen", "stdio://"], {
+    const child = spawn(this.executable, [...windowsSandboxArgs(this.windowsSandbox), "app-server", "--listen", "stdio://"], {
       cwd: this.cwd, windowsHide: true, env: childEnvironment(), stdio: "pipe"
     });
     this.child = child;
@@ -128,8 +137,10 @@ export class AppServer {
   }
 }
 
-export async function withServer<T>(executable: string, cwd: string, run: (server: AppServer) => Promise<T>): Promise<T> {
-  const server = new AppServer(executable, cwd);
+export async function withServer<T>(
+  executable: string, cwd: string, run: (server: AppServer) => Promise<T>, windowsSandbox?: WindowsSandbox
+): Promise<T> {
+  const server = new AppServer(executable, cwd, windowsSandbox);
   try {
     await server.open();
     return await run(server);

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { childEnvironment } from "./app-server";
+import { childEnvironment, windowsSandboxArgs } from "./app-server";
+import type { WindowsSandbox } from "./config";
 import { PersistedChatState } from "./types";
 
 export interface CodexCliPromptOptions {
@@ -38,7 +39,7 @@ interface ParsedJsonEvent {
 }
 
 export class CodexCliBridge {
-  constructor(private readonly codexCliPath: string) {}
+  constructor(private readonly codexCliPath: string, private readonly windowsSandbox?: WindowsSandbox) {}
 
   createSession(options: CodexCliPromptOptions): CodexCliRun {
     const args = ["exec", "--sandbox", options.settings?.access ?? "read-only", ...this.buildArgs(options, true), "--", options.prompt];
@@ -114,7 +115,7 @@ export class CodexCliBridge {
 
     const completed = new Promise<CodexCliRunResult>((resolve, reject) => {
       try {
-        const child = spawn(this.codexCliPath, args, {
+        const child = spawn(this.codexCliPath, [...windowsSandboxArgs(this.windowsSandbox), ...args], {
           cwd,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
