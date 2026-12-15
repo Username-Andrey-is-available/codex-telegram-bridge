@@ -1229,7 +1229,11 @@ export class TelegramCodexBridge {
   }
 
   private async sendAssistantMessage(chatId: number, text: string, projectPath: string | null, title?: string): Promise<void> {
-    await this.sendLongMessage(chatId, text, title);
+    const display = mapOutsideCodeFences(text, line => replaceCodexFileCitations(line, citation => {
+      const filePath = normalizeLocalFileCandidate(citation.filePath);
+      return filePath ? path.basename(filePath) : citation.markup;
+    }));
+    await this.sendLongMessage(chatId, display, title);
 
     const attachments = await this.resolveOutgoingAttachments(text, projectPath);
     for (const attachment of attachments) {
@@ -1244,32 +1248,26 @@ export class TelegramCodexBridge {
 
     const result: OutgoingTelegramAttachment[] = [];
     const seen = new Set<string>();
+    const realRoot = await fs.realpath(projectPath).catch(() => null);
+    if (!realRoot) return [];
 
     for (const candidate of extractOutgoingFileCandidates(text)) {
       const filePath = normalizeLocalFileCandidate(candidate.filePath);
-      if (!filePath || seen.has(normalizePath(filePath)) || !isSameOrParentPath(projectPath, filePath)) {
+      if (!filePath || !isSameOrParentPath(projectPath, filePath)) {
         continue;
       }
 
-      let stat;
       try {
         const realFile = await fs.realpath(filePath);
-        const root = await fs.realpath(projectPath);
-        if (!isSameOrParentPath(root, realFile) || /^\.env(?:\.|$)/i.test(path.basename(realFile))) continue;
-        stat = await fs.stat(realFile);
+        const key = normalizePath(realFile);
+        if (seen.has(key) || !isSameOrParentPath(realRoot, realFile) ||
+            [filePath, realFile].some(file => /^\.env(?:\.|$)/i.test(path.basename(file)))) continue;
+        if (!(await fs.stat(realFile)).isFile()) continue;
+        seen.add(key);
+        result.push({ filePath: realFile, kindHint: candidate.kindHint });
       } catch {
-        continue;
+        // The referenced file may no longer be present.
       }
-
-      if (!stat.isFile()) {
-        continue;
-      }
-
-      seen.add(normalizePath(filePath));
-      result.push({
-        filePath,
-        kindHint: candidate.kindHint
-      });
     }
 
     return result;
@@ -1723,7 +1721,13 @@ function extensionForVoiceMimeType(mimeType: string | undefined): string {
 function extractOutgoingFileCandidates(text: string): OutgoingTelegramAttachment[] {
   const candidates: OutgoingTelegramAttachment[] = [];
 
-  for (const line of linesOutsideCodeFences(text)) {
+  mapOutsideCodeFences(text, original => {
+    const line = replaceCodexFileCitations(original, citation => {
+      if (citation.purpose === "output") {
+        candidates.push({ filePath: citation.filePath, kindHint: "auto" });
+      }
+      return "";
+    });
     for (const candidate of extractMarkdownFileCandidates(line)) {
       candidates.push(candidate);
     }
@@ -1731,7 +1735,7 @@ function extractOutgoingFileCandidates(text: string): OutgoingTelegramAttachment
     const explicit = extractExplicitTelegramAttachmentCandidate(line);
     if (explicit) {
       candidates.push(explicit);
-      continue;
+      return original;
     }
 
     const barePath = extractBareLocalFilePathLine(line);
@@ -1741,7 +1745,8 @@ function extractOutgoingFileCandidates(text: string): OutgoingTelegramAttachment
         kindHint: "auto"
       });
     }
-  }
+    return original;
+  });
 
   return candidates;
 }
@@ -1799,23 +1804,43 @@ function extractMarkdownFileCandidates(line: string): OutgoingTelegramAttachment
   return result;
 }
 
-function linesOutsideCodeFences(text: string): string[] {
-  const result: string[] = [];
-  let insideFence = false;
+interface CodexFileCitation {
+  filePath: string;
+  purpose?: string;
+  markup: string;
+}
 
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      insideFence = !insideFence;
-      continue;
+function replaceCodexFileCitations(line: string, replace: (citation: CodexFileCitation) => string): string {
+  const syntax = /(`+)[^`\r\n]+\1|(?<!\\):codex-file-citation\{[ \t]*((?:[a-z][\w-]*[ \t]*=[ \t]*"(?:\\.|[^"\\\r\n])*"[ \t]*)+)\}/gi;
+  return line.replace(syntax, (markup, codeFence: string | undefined, attributes: string | undefined) => {
+    if (codeFence || !attributes) return markup;
+    const values = new Map<string, string>();
+    for (const match of attributes.matchAll(/([a-z][\w-]*)[ \t]*=[ \t]*"((?:\\.|[^"\\\r\n])*)"/gi)) {
+      if (values.has(match[1])) return markup;
+      values.set(match[1], match[2].replace(/\\([\\"])/g, "$1"));
     }
+    const filePath = values.get("path");
+    return filePath ? replace({ filePath, purpose: values.get("purpose"), markup }) : markup;
+  });
+}
 
-    if (!insideFence) {
-      result.push(line);
+function mapOutsideCodeFences(text: string, map: (line: string) => string): string {
+  let fence: string | undefined;
+  return text.split(/(\r?\n)/).map((line, index) => {
+    if (index % 2 !== 0) return line;
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = undefined;
+      }
+      return line;
     }
-  }
-
-  return result;
+    if (marker) {
+      fence = marker[1];
+      return line;
+    }
+    return map(line);
+  }).join("");
 }
 
 function looksLikeLocalPath(value: string): boolean {

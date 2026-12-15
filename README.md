@@ -287,6 +287,7 @@ curl.exe -L -o .\data\models\ggml-small-q5_1.bin https://huggingface.co/ggergano
 
 Codex-to-Telegram:
 
+- Codex output file citations become Telegram attachments. Source citations display only the file name
 - if Codex replies with a local file path on its own line, the bridge uploads that file back to Telegram
 - markdown image links such as `![preview](D:\project\image.png)` are uploaded as photos
 - markdown file links such as `[report](D:\project\report.pdf)` are uploaded as documents

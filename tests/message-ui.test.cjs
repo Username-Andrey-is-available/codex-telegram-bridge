@@ -403,3 +403,35 @@ test('a project choice expires when the owner cancels the wizard', async t => {
   assert.match(calls.findLast(c => c.kind === 'edit').text, /Открой список заново/);
   await assert.rejects(fs.stat(path.join(dir, 'Cancelled')), { code: 'ENOENT' });
 });
+test('Codex output citations send a project PDF once and render its file name', async t => {
+  const dir = await temporaryDirectory(t);
+  const { bridge, calls } = mockBridge(dir);
+  const output = path.join(dir, 'Заголовки & обзор.pdf');
+  const source = path.join(dir, 'internal notes.pdf');
+  const example = path.join(dir, 'example.pdf');
+  for (const file of [output, source, example]) await fs.writeFile(file, '%PDF-test');
+  const citation = (file, purpose) => ':codex-file-citation{path="' + file.split(path.sep).join('/') + '" purpose="' + purpose + '"}';
+  const text = [
+    'Готово.',
+    citation(output, 'output'),
+    citation(output, 'output'),
+    citation(source, 'source'),
+    '~~~',
+    citation(example, 'output'),
+    '~~~',
+    String.fromCharCode(96) + citation(example, 'output') + String.fromCharCode(96)
+  ].join('\n');
+  await bridge.sendAssistantMessage(42, text, dir);
+  assert.deepEqual(calls.filter(call => call.kind === 'document').map(call => call.filePath), [await fs.realpath(output)]);
+  const reply = calls.find(call => call.kind === 'send').text;
+  assert.match(reply, /Заголовки &amp; обзор.pdf/);
+  assert.doesNotMatch(reply, /codex-file-citation[^\n]+Заголовки/);
+  assert.match(reply, /codex-file-citation[^\n]+example.pdf/);
+  const outside = await temporaryDirectory(t);
+  const external = path.join(outside, 'outside.pdf');
+  await fs.writeFile(external, 'not a project file');
+  const junction = path.join(dir, 'junction');
+  await fs.symlink(outside, junction, 'junction');
+  assert.deepEqual(await bridge.resolveOutgoingAttachments(citation(external, 'output'), dir), []);
+  assert.deepEqual(await bridge.resolveOutgoingAttachments(citation(path.join(junction, 'outside.pdf'), 'output'), dir), []);
+});
